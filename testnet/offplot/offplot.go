@@ -215,17 +215,17 @@ func main() {
 
 	p.Add(plotter.NewGrid())
 
-	line, err := plotter.NewLine(data)
-	if err != nil {
-		log.Fatalf("error during plot: %s", err)
-	}
-	p.Add(line)
-	// scatter, err := plotter.NewScatter(data)
+	// line, err := plotter.NewLine(data)
 	// if err != nil {
 	// 	log.Fatalf("error during plot: %s", err)
 	// }
-	// scatter.GlyphStyle.Radius = vg.Points(0.01)
-	// p.Add(scatter)
+	// p.Add(line)
+	scatter, err := plotter.NewScatter(data)
+	if err != nil {
+		log.Fatalf("error during plot: %s", err)
+	}
+	scatter.GlyphStyle.Radius = vg.Points(0.01)
+	p.Add(scatter)
 
 	if limitSet {
 		p.Y.Max = math.Abs(limit)
