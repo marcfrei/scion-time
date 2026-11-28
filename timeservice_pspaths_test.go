@@ -37,8 +37,8 @@ func testScanPath(m, eg, d int, e float64) *scanPath {
 		n: n, sum: n * e, sum2: n * (e*e + 1e6)}
 }
 
-func testOpts() quickScanOptions {
-	return quickScanOptions{tol: 250 * time.Nanosecond, tolRel: 0.25, minPool: 10, remain: 5}
+func testOpts() pathScanOptions {
+	return pathScanOptions{tol: 250 * time.Nanosecond, tolRel: 0.25, minPool: 10, remain: 5}
 }
 
 func TestBatches(t *testing.T) {
@@ -221,7 +221,7 @@ func TestHelpers(t *testing.T) {
 // asymmetric and 10 strongly asymmetric paths, a CTS offset that moves with
 // the clock, and one disturbed round.
 func TestQuickScanPipeline(t *testing.T) {
-	q := &quickScan{log: slog.Default(), k: 7, w: bufio.NewWriter(io.Discard), paths: map[string]*scanPath{}}
+	q := &pathScan{log: slog.Default(), k: 7, w: bufio.NewWriter(io.Discard), paths: map[string]*scanPath{}}
 	rng := rand.New(rand.NewPCG(1, 2))
 	truth := map[string]float64{}
 	phase := map[string]float64{} // oscillating paths only
@@ -340,7 +340,7 @@ func TestQuickScanPipeline(t *testing.T) {
 func TestSurveyProcess(t *testing.T) {
 	for _, survey := range []bool{true, false} {
 		var buf bytes.Buffer
-		q := &quickScan{log: slog.Default(), k: 7, survey: survey, w: bufio.NewWriter(&buf), paths: map[string]*scanPath{}}
+		q := &pathScan{log: slog.Default(), k: 7, survey: survey, w: bufio.NewWriter(&buf), paths: map[string]*scanPath{}}
 		sp := testScanPath(0, 2, 1, 0)
 		sp.n, sp.sum, sp.sum2 = 0, 0, 0
 		q.paths[sp.fp] = sp

@@ -1098,7 +1098,7 @@ func main() {
 		periodic                bool
 		selectK                 int
 		quick                   bool
-		scanOpts                quickScanOptions
+		scanOpts                pathScanOptions
 	)
 
 	infoFlags := flag.NewFlagSet("info", flag.ExitOnError)
@@ -1385,7 +1385,7 @@ func main() {
 			exitWithUsage()
 		}
 		initLogger(logLevel())
-		runQuickScan(configFile, scanOpts)
+		runPreselectPaths(configFile, scanOpts)
 	case drkeyFlags.Name():
 		err := drkeyFlags.Parse(os.Args[2:])
 		if err != nil || drkeyFlags.NArg() != 0 {

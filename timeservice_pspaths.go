@@ -1,6 +1,7 @@
-// Quick path scan: measures all SCION paths to the server in batches, ranks
-// them by their error against GNSS and selects a path pool for scion_paths.
-// The survey measures all paths in rotation for days, only to record them.
+// Path scans of command preselectpaths. The quick scan measures all SCION paths
+// to the server in batches, ranks them by their error against GNSS and selects
+// a path pool for scion_paths. The survey measures all paths in rotation for
+// days, only to record them.
 // See doc/path-scan-design-2026-11-16.md.
 
 package main
@@ -42,9 +43,9 @@ const (
 	quickScanMaxDiscard  = 0.02    // share of discarded rounds that aborts the scan
 	quickScanMaxLoss     = 0.05    // per path after stage 1, and rounds without any pick
 	quickScanMaxDrift    = 5000.0  // ns of CTS change within 10 s (0.5 ppm)
-	quickScanTestStep    = 100 * time.Microsecond
-	quickScanTestTol     = 5000.0 // ns
-	quickScanTestDwell   = 30 * time.Second
+	scanTestStep         = 100 * time.Microsecond
+	scanTestTol          = 5000.0 // ns
+	scanTestDwell        = 30 * time.Second
 	quickScanDraws       = 100
 	quickScanMarker      = "# preselectpaths:"
 )
@@ -63,7 +64,7 @@ var quickScanStages = []struct {
 	{9 * time.Minute, 0},
 }
 
-type quickScanOptions struct {
+type pathScanOptions struct {
 	out      string
 	update   bool
 	tol      time.Duration
@@ -188,7 +189,7 @@ type ctsSample struct {
 	off time.Duration
 }
 
-type quickScan struct {
+type pathScan struct {
 	log      *slog.Logger
 	clk      *ntpReferenceClockSCION
 	clock    *clocks.AdjustableClock
@@ -222,13 +223,13 @@ type quickScan struct {
 	err       error
 }
 
-func runQuickScan(configFile string, opts quickScanOptions) {
+func runPreselectPaths(configFile string, opts pathScanOptions) {
 	ctx := context.Background()
 	log := slog.Default()
 
 	cfg := loadConfig(configFile)
 	if cfg.NTLCTSOff == "" {
-		logbase.Fatal(log, "quick scan requires ntl_ctsoff")
+		logbase.Fatal(log, "path scan requires ntl_ctsoff")
 	}
 	localAddr := localAddress(cfg)
 	checkClocks(log, cfg, localAddr, false /* server */)
@@ -237,13 +238,13 @@ func runQuickScan(configFile string, opts quickScanOptions) {
 	for _, c := range refClocks {
 		if sc, ok := c.(*ntpReferenceClockSCION); ok {
 			if clk != nil {
-				logbase.Fatal(log, "quick scan requires exactly one SCION reference clock")
+				logbase.Fatal(log, "path scan requires exactly one SCION reference clock")
 			}
 			clk = sc
 		}
 	}
 	if clk == nil || clk.pather == nil || clk.remoteAddr.IA == clk.localAddr.IA {
-		logbase.Fatal(log, "quick scan requires a SCION reference clock in another AS")
+		logbase.Fatal(log, "path scan requires a SCION reference clock in another AS")
 	}
 	if dispatcherMode(cfg) == dispatcherModeInternal {
 		server.StartSCIONDispatcher(ctx, log, snet.CopyUDPAddr(localAddr.Host))
@@ -252,7 +253,7 @@ func runQuickScan(configFile string, opts quickScanOptions) {
 	syncCfg := syncConfig(cfg)
 	kp, ki := piControllerConfig(cfg)
 	clock := clocks.NewAdjustableClock(log, cfg.SyncClock)
-	q := &quickScan{
+	q := &pathScan{
 		log:      log,
 		clk:      clk,
 		clock:    clock,
@@ -310,7 +311,7 @@ func runQuickScan(configFile string, opts quickScanOptions) {
 	if opts.survey {
 		err = q.runSurvey(opts.dwell, opts.duration)
 	} else {
-		err = q.run(opts)
+		err = q.runQuick(opts)
 	}
 	q.mu.Lock()
 	ferr := errors.Join(q.w.Flush(), f.Close())
@@ -325,7 +326,7 @@ func runQuickScan(configFile string, opts quickScanOptions) {
 }
 
 // addPaths adds the paths to the server that are not known yet.
-func (q *quickScan) addPaths() {
+func (q *pathScan) addPaths() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, p := range q.clk.pather.Paths(q.clk.remoteAddr.IA) {
@@ -341,7 +342,7 @@ func (q *quickScan) addPaths() {
 }
 
 // start runs the self-test, then steps the clock to GNSS and holds it there.
-func (q *quickScan) start() error {
+func (q *pathScan) start() error {
 	time.Sleep(3 * time.Second)
 	q.mu.Lock()
 	n := len(q.cts)
@@ -382,7 +383,7 @@ func (q *quickScan) start() error {
 	return nil
 }
 
-func (q *quickScan) run(opts quickScanOptions) error {
+func (q *pathScan) runQuick(opts pathScanOptions) error {
 	if err := q.start(); err != nil {
 		return err
 	}
@@ -422,7 +423,7 @@ func (q *quickScan) run(opts quickScanOptions) error {
 // The survey only records: it keeps no statistics and stops for nothing but a
 // failed self-test or a write error, so that a server outage or a gap in the
 // CTS offsets costs only the data of that time.
-func (q *quickScan) runSurvey(dwell, duration time.Duration) error {
+func (q *pathScan) runSurvey(dwell, duration time.Duration) error {
 	if err := q.start(); err != nil {
 		return err
 	}
@@ -453,11 +454,11 @@ func (q *quickScan) runSurvey(dwell, duration time.Duration) error {
 
 // writef writes to the scan file. The bufio.Writer keeps the first write
 // error and returns it from Flush, which is checked.
-func (q *quickScan) writef(format string, a ...any) {
+func (q *pathScan) writef(format string, a ...any) {
 	_, _ = fmt.Fprintf(q.w, format, a...)
 }
 
-func (q *quickScan) ctsSink(off time.Duration) {
+func (q *pathScan) ctsSink(off time.Duration) {
 	now := time.Now()
 	q.mu.Lock()
 	q.cts = append(q.cts, ctsSample{t: now, off: off})
@@ -472,7 +473,7 @@ func (q *quickScan) ctsSink(off time.Duration) {
 	}
 }
 
-func (q *quickScan) stepClock(off time.Duration) {
+func (q *pathScan) stepClock(off time.Duration) {
 	q.clock.Step(off)
 	q.mu.Lock()
 	q.lastStep = time.Now()
@@ -480,7 +481,7 @@ func (q *quickScan) stepClock(off time.Duration) {
 }
 
 // measure runs rounds on a batch of paths for one dwell.
-func (q *quickScan) measure(b []*scanPath, d time.Duration) error {
+func (q *pathScan) measure(b []*scanPath, d time.Duration) error {
 	q.mu.Lock()
 	q.dwell++
 	q.writef("b,%d", time.Now().UnixNano())
@@ -540,7 +541,7 @@ func (q *quickScan) measure(b []*scanPath, d time.Duration) error {
 }
 
 // process evaluates the picks that have CTS samples on both sides.
-func (q *quickScan) process() {
+func (q *pathScan) process() {
 	q.mu.Lock()
 	if len(q.cts) < 2 {
 		q.mu.Unlock()
@@ -699,7 +700,7 @@ func interpCTS(cts []ctsSample, t time.Time) (time.Duration, bool) {
 // selfTest steps the clock and checks that the measured offsets and the CTS
 // offset move alike: the CTS must compare the clock that timestamps the
 // packets, with the sign of the measured offsets.
-func (q *quickScan) selfTest(b []*scanPath) error {
+func (q *pathScan) selfTest(b []*scanPath) error {
 	q.mu.Lock()
 	q.testing = true
 	q.mu.Unlock()
@@ -712,7 +713,7 @@ func (q *quickScan) selfTest(b []*scanPath) error {
 
 	window := func() (offs map[string][]float64, c float64, t0, t1 time.Time, slope float64, err error) {
 		start := time.Now()
-		if err = q.measure(b, quickScanTestDwell); err != nil {
+		if err = q.measure(b, scanTestDwell); err != nil {
 			return
 		}
 		time.Sleep(2 * time.Second)
@@ -750,9 +751,9 @@ func (q *quickScan) selfTest(b []*scanPath) error {
 	if err != nil {
 		return err
 	}
-	q.stepClock(quickScanTestStep)
+	q.stepClock(scanTestStep)
 	o2, c2, b0, b1, _, err := window()
-	q.stepClock(-quickScanTestStep)
+	q.stepClock(-scanTestStep)
 	if err != nil {
 		return err
 	}
@@ -768,13 +769,13 @@ func (q *quickScan) selfTest(b []*scanPath) error {
 	dOff := median(dm)
 	drift := slope * float64(b0.Add(b1.Sub(b0)/2).Sub(a0.Add(a1.Sub(a0)/2)))
 	dCTS := c2 - c1
-	step := -float64(quickScanTestStep)
-	q.log.LogAttrs(context.Background(), slog.LevelInfo, "quick path scan self-test",
+	step := -float64(scanTestStep)
+	q.log.LogAttrs(context.Background(), slog.LevelInfo, "path scan self-test",
 		slog.Float64("offset change [us]", dOff/1e3), slog.Float64("CTS change [us]", dCTS/1e3),
 		slog.Float64("drift [us]", drift/1e3))
-	if math.Abs(dOff-dCTS) > quickScanTestTol || math.Abs(dCTS-drift-step) > quickScanTestTol {
+	if math.Abs(dOff-dCTS) > scanTestTol || math.Abs(dCTS-drift-step) > scanTestTol {
 		return fmt.Errorf("self-test failed: a clock step of %v changed the measured offsets by %.1f us and the CTS offset by %.1f us (drift %.1f us); check ntl_ctsoff",
-			quickScanTestStep, dOff/1e3, dCTS/1e3, drift/1e3)
+			scanTestStep, dOff/1e3, dCTS/1e3, drift/1e3)
 	}
 	return nil
 }
@@ -789,7 +790,7 @@ func median(x []float64) float64 {
 	return (y[n/2-1] + y[n/2]) / 2
 }
 
-func (q *quickScan) inRace() []*scanPath {
+func (q *pathScan) inRace() []*scanPath {
 	var r []*scanPath
 	for _, sp := range q.order {
 		if sp.out == "" {
@@ -820,7 +821,7 @@ func batches(ps []*scanPath, k int) [][]*scanPath {
 
 func absMean(sp *scanPath) float64 { return math.Abs(sp.mean()) }
 
-func (q *quickScan) eliminate(si, limit int, opts quickScanOptions) {
+func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 	for _, sp := range q.inRace() {
 		switch {
 		case sp.n == 0:
@@ -915,7 +916,7 @@ func expectedError(pool []*scanPath, k int, err func(*scanPath) float64) float64
 // cutoff returns the size of the largest pool, taken from paths sorted by
 // err, whose expected error is within the tolerance of the best size, and that
 // best expected error and the tolerance.
-func cutoff(sorted []*scanPath, k int, opts quickScanOptions, err func(*scanPath) float64) (n int, best, tol float64) {
+func cutoff(sorted []*scanPath, k int, opts pathScanOptions, err func(*scanPath) float64) (n int, best, tol float64) {
 	if len(sorted) <= opts.minPool {
 		return len(sorted), 0, 0
 	}
@@ -1016,7 +1017,7 @@ func hops(ifaces []snet.PathInterface) string {
 // their scores: the cutoff, or the fixed bound -max-error, then a ceiling per
 // path, then the resilience rule, which may only add paths below the ceiling:
 // accuracy and stability come before resilience.
-func selectPool(in []*scanPath, k int, opts quickScanOptions) (pool, added []*scanPath, weak []snet.PathInterface) {
+func selectPool(in []*scanPath, k int, opts pathScanOptions) (pool, added []*scanPath, weak []snet.PathInterface) {
 	score := func(sp *scanPath) float64 { return sp.score() }
 	in = slices.Clone(in)
 	slices.SortFunc(in, func(a, b *scanPath) int { return cmpFloat(a.score(), b.score()) })
@@ -1053,7 +1054,7 @@ func selectPool(in []*scanPath, k int, opts quickScanOptions) (pool, added []*sc
 	return append(pool, added...), added, weak
 }
 
-func (q *quickScan) finish(opts quickScanOptions) error {
+func (q *pathScan) finish(opts pathScanOptions) error {
 	if q.stageRounds > 0 && 1-float64(q.hitRounds)/float64(q.stageRounds) > quickScanMaxLoss {
 		return fmt.Errorf("%d of %d rounds without any measurement", q.stageRounds-q.hitRounds, q.stageRounds)
 	}
@@ -1076,7 +1077,7 @@ func (q *quickScan) finish(opts quickScanOptions) error {
 	return nil
 }
 
-func (q *quickScan) report(in, pool, added []*scanPath, weak, spof []snet.PathInterface, ee float64) {
+func (q *pathScan) report(in, pool, added []*scanPath, weak, spof []snet.PathInterface, ee float64) {
 	fmt.Printf("%-10s %9s %6s %6s %6s %6s %6s %6s %6s  %-6s %s\n",
 		"path", "e [us]", "var", "score", "se", "sigma", "picks", "loss", "rej", "status", "hops")
 	for _, sp := range in {
@@ -1164,7 +1165,7 @@ func replaceScionPaths(content, block string) string {
 	return strings.Join(lines[:start], "") + block + strings.Join(lines[min(end+1, len(lines)):], "")
 }
 
-func (q *quickScan) updateConfig(block string, pool []*scanPath) error {
+func (q *pathScan) updateConfig(block string, pool []*scanPath) error {
 	file := q.configFile
 	st, err := os.Stat(file)
 	if err != nil {
