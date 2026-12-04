@@ -66,6 +66,14 @@ func (c *AdjustableClock) SetFrequency(frequency float64) {
 	if err != nil {
 		logbase.Fatal(c.log, "unix.ClockAdjtime failed", slog.Any("error", err))
 	}
+	if c.clockID != unix.CLOCK_REALTIME {
+		// Set NTL IN_SYNC
+		tx = unix.Timex{Modes: unix.ADJ_SETOFFSET | unix.ADJ_NANO}
+		_, err = unix.ClockAdjtime(c.clockID, &tx)
+		if err != nil {
+			logbase.Fatal(c.log, "unix.ClockAdjtime failed", slog.Any("error", err))
+		}
+	}
 }
 
 func (c *AdjustableClock) Step(offset time.Duration) {
