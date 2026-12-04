@@ -109,6 +109,7 @@ type ntpReferenceClockIP struct {
 	ntpc       *client.IPClient
 	localAddr  *net.UDPAddr
 	remoteAddr *net.UDPAddr
+	offset     time.Duration
 }
 
 type ntpReferenceClockSCION struct {
@@ -116,6 +117,7 @@ type ntpReferenceClockSCION struct {
 	ntpcs      [scionRefClockNumClient]*client.SCIONClient
 	localAddr  udp.UDPAddr
 	remoteAddr udp.UDPAddr
+	offset     time.Duration
 	publicIP   net.IP
 	pather     *scion.Pather
 	paths      []string
@@ -227,13 +229,14 @@ func configureIPClientNTS(c *client.IPClient, ntskeServer string, ntskeInsecureS
 }
 
 func newNTPReferenceClockIP(
-	log *slog.Logger, localAddr, remoteAddr *net.UDPAddr, dscp uint8,
+	log *slog.Logger, localAddr, remoteAddr *net.UDPAddr, offset time.Duration, dscp uint8,
 	filterSize int, filterMaxRTDExcess time.Duration,
 	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockIP {
 	c := &ntpReferenceClockIP{
 		log:        log,
 		localAddr:  localAddr,
 		remoteAddr: remoteAddr,
+		offset:     offset,
 	}
 	c.ntpc = &client.IPClient{
 		Log:             log,
@@ -249,7 +252,11 @@ func newNTPReferenceClockIP(
 
 func (c *ntpReferenceClockIP) MeasureClockOffset(ctx context.Context) (
 	time.Time, time.Duration, error) {
-	return client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr)
+	ts, off, err := client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr)
+	if err != nil {
+		return ts, off, err
+	}
+	return ts, off + c.offset, nil
 }
 
 func configureSCIONClientNTS(c *client.SCIONClient, ntskeServer string, ntskeInsecureSkipVerify bool,
@@ -278,13 +285,14 @@ func configureSCIONClientNTS(c *client.SCIONClient, ntskeServer string, ntskeIns
 
 func newNTPReferenceClockSCION(
 	log *slog.Logger, cpc scion.ControlPlaneConnector,
-	localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, dscp uint8,
+	localAddr, remoteAddr udp.UDPAddr, offset time.Duration, publicIP net.IP, dscp uint8,
 	filterSize int, filterMaxRTDExcess time.Duration,
 	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockSCION {
 	c := &ntpReferenceClockSCION{
 		log:        log,
 		localAddr:  localAddr,
 		remoteAddr: remoteAddr,
+		offset:     offset,
 		publicIP:   publicIP,
 	}
 	for i := range len(c.ntpcs) {
@@ -322,8 +330,12 @@ func (c *ntpReferenceClockSCION) MeasureClockOffset(ctx context.Context) (
 			}
 		}
 	}
-	return client.MeasureClockOffsetSCION(
+	ts, off, err := client.MeasureClockOffsetSCION(
 		ctx, c.log, c.ntpcs[:], c.localAddr, c.remoteAddr, c.publicIP, ps)
+	if err != nil {
+		return ts, off, err
+	}
+	return ts, off + c.offset, nil
 }
 
 func loadConfig(configFile string) svcConfig {
@@ -649,6 +661,12 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 
 	var dstIAs []addr.IA
 	for _, s := range cfg.NTPReferenceClocks {
+		var offset time.Duration
+		if i := strings.LastIndexByte(s, ','); i >= 0 {
+			if o, err := strconv.Atoi(s[i+1:]); err == nil {
+				s, offset = s[:i], time.Duration(o)*time.Second
+			}
+		}
 		remoteAddr, err := snet.ParseUDPAddr(s)
 		if err != nil {
 			logbase.Fatal(slog.Default(), "failed to parse reference clock address",
@@ -658,14 +676,14 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 		if !remoteAddr.IA.IsZero() {
 			refClocks = append(refClocks, newNTPReferenceClockSCION(log,
 				controlPlaneConnectorFromConfig(cfg),
-				udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), publicIP,
-				dscp, filterSize, filterMaxRTDExcess,
+				udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), offset,
+				publicIP, dscp, filterSize, filterMaxRTDExcess,
 				cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 			))
 			dstIAs = append(dstIAs, remoteAddr.IA)
 		} else {
 			refClocks = append(refClocks, newNTPReferenceClockIP(log,
-				ipLocalAddr, remoteAddr.Host,
+				ipLocalAddr, remoteAddr.Host, offset,
 				dscp, filterSize, filterMaxRTDExcess,
 				cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 			))
@@ -683,8 +701,8 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 		ntskeServer := ntskeServerFromRemoteAddr(s)
 		peerClocks = append(peerClocks, newNTPReferenceClockSCION(log,
 			controlPlaneConnectorFromConfig(cfg),
-			udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), publicIP,
-			dscp, filterSize, filterMaxRTDExcess,
+			udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr),
+			0 /* offset */, publicIP, dscp, filterSize, filterMaxRTDExcess,
 			cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 		))
 		dstIAs = append(dstIAs, remoteAddr.IA)
