@@ -584,9 +584,9 @@ func (q *pathScan) process() {
 		return
 	}
 	if steer && time.Since(lastStep) > 15*time.Second {
-		for i := len(cts) - 1; i >= 0; i-- {
-			if dt := last.Sub(cts[i].t); dt >= 10*time.Second {
-				if math.Abs(float64(cts[len(cts)-1].off-cts[i].off)) > quickScanMaxDrift*dt.Seconds()/10 {
+		for _, ct := range slices.Backward(cts) {
+			if dt := last.Sub(ct.t); dt >= 10*time.Second {
+				if math.Abs(float64(cts[len(cts)-1].off-ct.off)) > quickScanMaxDrift*dt.Seconds()/10 {
 					q.err = errors.New("clock not held on GNSS: CTS offset drifts by more than 0.5 ppm")
 					return
 				}
