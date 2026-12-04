@@ -125,10 +125,22 @@ func HardwareTimestamping(iface string) bool {
 	return iface != ""
 }
 
+// timestampingClocks maps network interfaces to the PTP hardware clocks that
+// timestamp their packets, for drivers that report an incorrect clock.
+var timestampingClocks map[string]string
+
+// SetTimestampingClocks sets the PTP hardware clock device of network
+// interfaces, e.g. {"eth0": "/dev/ptp2"}. It must be called before any
+// timestamping clock is created.
+func SetTimestampingClocks(m map[string]string) {
+	timestampingClocks = m
+}
+
 // TimestampingClock is the clock that timestamps packets on sockets configured
 // with EnableTimestamping(conn, iface, index): the PTP hardware clock with the
-// given index or, if index is negative, the one of network interface iface.
-// Without hardware timestamping, it is CLOCK_REALTIME.
+// given index or, if index is negative, the one of network interface iface as
+// set by SetTimestampingClocks or reported by its driver. Without hardware
+// timestamping, it is CLOCK_REALTIME.
 type TimestampingClock struct {
 	dev     string
 	clockID int32
@@ -143,22 +155,27 @@ func NewTimestampingClock(iface string, index int) (*TimestampingClock, error) {
 		}
 		return &TimestampingClock{clockID: unix.CLOCK_REALTIME, epoch: epoch}, nil
 	}
-	if index < 0 {
-		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
-		if err != nil {
-			return nil, err
+	var dev string
+	if index >= 0 {
+		dev = "/dev/ptp" + strconv.Itoa(index)
+	} else {
+		dev = timestampingClocks[iface]
+		if dev == "" {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+			if err != nil {
+				return nil, err
+			}
+			info, err := unix.IoctlGetEthtoolTsInfo(fd, iface)
+			_ = unix.Close(fd)
+			if err != nil {
+				return nil, err
+			}
+			if info.Phc_index < 0 {
+				return nil, errNoPHC
+			}
+			dev = "/dev/ptp" + strconv.Itoa(int(info.Phc_index))
 		}
-		info, err := unix.IoctlGetEthtoolTsInfo(fd, iface)
-		_ = unix.Close(fd)
-		if err != nil {
-			return nil, err
-		}
-		if info.Phc_index < 0 {
-			return nil, errNoPHC
-		}
-		index = int(info.Phc_index)
 	}
-	dev := "/dev/ptp" + strconv.Itoa(index)
 	fd, err := unix.Open(dev, unix.O_RDONLY, 0)
 	if err != nil {
 		return nil, err

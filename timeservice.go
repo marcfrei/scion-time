@@ -67,41 +67,42 @@ const (
 )
 
 type svcConfig struct {
-	LocalAddr               string   `toml:"local_address,omitempty"`
-	LocalMetricsAddr        string   `toml:"local_metrics_address,omitempty"`
-	SCIONDaemonAddr         string   `toml:"scion_daemon_address,omitempty"`
-	SCIONEndhostAPIAddr     string   `toml:"scion_endhost_api_address,omitempty"`
-	SCIONTopoFile           string   `toml:"scion_topo_file,omitempty"`
-	SCIONCertsDir           string   `toml:"scion_certs_dir,omitempty"`
-	SCIONPersistTRCs        bool     `toml:"scion_persist_trcs,omitempty"`
-	SCIONDispatcherMode     string   `toml:"scion_dispatcher_mode,omitempty"`
-	SCIONPublicAddr         string   `toml:"scion_public_address,omitempty"`
-	SCIONPaths              []string `toml:"scion_paths,omitempty"`
-	RemoteAddr              string   `toml:"remote_address,omitempty"`
-	MBGReferenceClocks      []string `toml:"mbg_reference_clocks,omitempty"`
-	PHCReferenceClocks      []string `toml:"phc_reference_clocks,omitempty"`
-	SHMReferenceClocks      []string `toml:"shm_reference_clocks,omitempty"`
-	NTPReferenceClocks      []string `toml:"ntp_reference_clocks,omitempty"`
-	SCIONPeers              []string `toml:"scion_peer_clocks,omitempty"`
-	NTSKECertFile           string   `toml:"ntske_cert_file,omitempty"`
-	NTSKEKeyFile            string   `toml:"ntske_key_file,omitempty"`
-	NTSKEServerName         string   `toml:"ntske_server_name,omitempty"`
-	AuthModes               []string `toml:"auth_modes,omitempty"`
-	NTSKEInsecureSkipVerify bool     `toml:"ntske_insecure_skip_verify,omitempty"`
-	DSCP                    uint8    `toml:"dscp,omitempty"` // must be in range [0, 63]
-	FilterSize              int      `toml:"filter_size,omitempty"`
-	FilterMaxRTDExcess      float64  `toml:"filter_max_rtd_excess,omitempty"`
-	PIControllerKP          float64  `toml:"pi_controller_kp,omitempty"`
-	PIControllerKI          float64  `toml:"pi_controller_ki,omitempty"`
-	SyncClock               string   `toml:"sync_clock,omitempty"`
-	ClockDrift              float64  `toml:"clock_drift,omitempty"`
-	ReferenceClockImpact    float64  `toml:"reference_clock_impact,omitempty"`
-	PeerClockImpact         float64  `toml:"peer_clock_impact,omitempty"`
-	PeerClockCutoff         float64  `toml:"peer_clock_cutoff,omitempty"`
-	SyncTimeout             float64  `toml:"sync_timeout,omitempty"`
-	SyncInterval            float64  `toml:"sync_interval,omitempty"`
-	PHCSync                 string   `toml:"phc_sync,omitempty"`
-	NTLCTSOff               string   `toml:"ntl_ctsoff,omitempty"`
+	LocalAddr               string            `toml:"local_address,omitempty"`
+	LocalMetricsAddr        string            `toml:"local_metrics_address,omitempty"`
+	SCIONDaemonAddr         string            `toml:"scion_daemon_address,omitempty"`
+	SCIONEndhostAPIAddr     string            `toml:"scion_endhost_api_address,omitempty"`
+	SCIONTopoFile           string            `toml:"scion_topo_file,omitempty"`
+	SCIONCertsDir           string            `toml:"scion_certs_dir,omitempty"`
+	SCIONPersistTRCs        bool              `toml:"scion_persist_trcs,omitempty"`
+	SCIONDispatcherMode     string            `toml:"scion_dispatcher_mode,omitempty"`
+	SCIONPublicAddr         string            `toml:"scion_public_address,omitempty"`
+	SCIONPaths              []string          `toml:"scion_paths,omitempty"`
+	RemoteAddr              string            `toml:"remote_address,omitempty"`
+	MBGReferenceClocks      []string          `toml:"mbg_reference_clocks,omitempty"`
+	PHCReferenceClocks      []string          `toml:"phc_reference_clocks,omitempty"`
+	SHMReferenceClocks      []string          `toml:"shm_reference_clocks,omitempty"`
+	NTPReferenceClocks      []string          `toml:"ntp_reference_clocks,omitempty"`
+	SCIONPeers              []string          `toml:"scion_peer_clocks,omitempty"`
+	NTSKECertFile           string            `toml:"ntske_cert_file,omitempty"`
+	NTSKEKeyFile            string            `toml:"ntske_key_file,omitempty"`
+	NTSKEServerName         string            `toml:"ntske_server_name,omitempty"`
+	AuthModes               []string          `toml:"auth_modes,omitempty"`
+	NTSKEInsecureSkipVerify bool              `toml:"ntske_insecure_skip_verify,omitempty"`
+	DSCP                    uint8             `toml:"dscp,omitempty"` // must be in range [0, 63]
+	FilterSize              int               `toml:"filter_size,omitempty"`
+	FilterMaxRTDExcess      float64           `toml:"filter_max_rtd_excess,omitempty"`
+	PIControllerKP          float64           `toml:"pi_controller_kp,omitempty"`
+	PIControllerKI          float64           `toml:"pi_controller_ki,omitempty"`
+	SyncClock               string            `toml:"sync_clock,omitempty"`
+	TimestampingClocks      map[string]string `toml:"timestamping_clocks,omitempty"`
+	ClockDrift              float64           `toml:"clock_drift,omitempty"`
+	ReferenceClockImpact    float64           `toml:"reference_clock_impact,omitempty"`
+	PeerClockImpact         float64           `toml:"peer_clock_impact,omitempty"`
+	PeerClockCutoff         float64           `toml:"peer_clock_cutoff,omitempty"`
+	SyncTimeout             float64           `toml:"sync_timeout,omitempty"`
+	SyncInterval            float64           `toml:"sync_interval,omitempty"`
+	PHCSync                 string            `toml:"phc_sync,omitempty"`
+	NTLCTSOff               string            `toml:"ntl_ctsoff,omitempty"`
 }
 
 type ntpReferenceClockIP struct {
@@ -348,6 +349,7 @@ func loadConfig(configFile string) svcConfig {
 	if err != nil {
 		logbase.Fatal(slog.Default(), "failed to decode configuration", slog.Any("error", err))
 	}
+	udp.SetTimestampingClocks(cfg.TimestampingClocks)
 	return cfg
 }
 

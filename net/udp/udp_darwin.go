@@ -37,6 +37,8 @@ func HardwareTimestamping(iface string) bool {
 	return false
 }
 
+func SetTimestampingClocks(m map[string]string) {}
+
 type TimestampingClock struct{}
 
 func NewTimestampingClock(iface string, index int) (*TimestampingClock, error) {
