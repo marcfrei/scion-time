@@ -15,6 +15,7 @@ import (
 	"encoding/csv"
 	"flag"
 	"fmt"
+	"image/color"
 	"io"
 	"log"
 	"math"
@@ -40,6 +41,15 @@ func main() {
 	flag.Float64Var(&lmin, "min", 0.0, "minimum")
 	flag.Float64Var(&lmax, "max", 0.0, "maximum")
 	flag.BoolVar(&png, "png", false, "write PNG instead of PDF")
+	var marks []time.Time
+	flag.Func("mark", "draw a red vertical line at an RFC 3339 time (repeatable)", func(s string) error {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return err
+		}
+		marks = append(marks, t)
+		return nil
+	})
 	flag.Parse()
 
 	var limitSet bool
@@ -233,6 +243,16 @@ func main() {
 	} else if minSet {
 		p.Y.Min = lmin
 		p.Y.Max = lmax
+	}
+
+	for _, m := range marks {
+		x := float64(m.Unix() - t0.Unix())
+		line, err := plotter.NewLine(plotter.XYs{{X: x, Y: p.Y.Min}, {X: x, Y: p.Y.Max}})
+		if err != nil {
+			log.Fatalf("error during plot: %s", err)
+		}
+		line.Color = color.RGBA{R: 255, A: 255}
+		p.Add(line)
 	}
 
 	var c interface {
