@@ -66,7 +66,12 @@ new EventSource("/events").onmessage = (e) => { if (e.data !== "{{.Version}}") l
 `))
 
 type bucketInfo struct {
-	name      string
+	bucket string
+	unit   string
+}
+
+type bucketCredentials struct {
+	bucket    string
 	region    string
 	accessKey string
 	secretKey string
@@ -156,11 +161,12 @@ func plot(ctx context.Context, client *s3.Client, bucket string, keys []string, 
 	return png, stats, nil
 }
 
-func listKeys(ctx context.Context, client *s3.Client, bucket string, since time.Time) ([]string, error) {
+func listKeys(ctx context.Context, client *s3.Client, bucket, unit string, since time.Time) ([]string, error) {
 	var keys []string
-	sinceStr := since.Format("20060102-150405.000")
 	paginator := s3.NewListObjectsV2Paginator(client, &s3.ListObjectsV2Input{
-		Bucket: aws.String(bucket),
+		Bucket:     aws.String(bucket),
+		Prefix:     aws.String(unit + "_"),
+		StartAfter: aws.String(unit + "_" + since.Format("20060102-150405.000")),
 	})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
@@ -168,24 +174,17 @@ func listKeys(ctx context.Context, client *s3.Client, bucket string, since time.
 			return nil, err
 		}
 		for _, obj := range page.Contents {
-			// Keys have the form "UNIT_20060102-150405.000.log.gz" (see testnet/journaltail),
-			// so the timestamps compare lexicographically.
-			key := aws.ToString(obj.Key)
-			i := strings.LastIndex(key, "_")
-			if i < 0 || key[i+1:] < sinceStr {
-				continue
-			}
-			keys = append(keys, key)
+			keys = append(keys, aws.ToString(obj.Key))
 		}
 	}
 	return keys, nil
 }
 
-func newClient(ctx context.Context, b bucketInfo) (*s3.Client, error) {
+func newClient(ctx context.Context, c bucketCredentials) (*s3.Client, error) {
 	cfg, err := config.LoadDefaultConfig(ctx,
-		config.WithRegion(b.region),
+		config.WithRegion(c.region),
 		config.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(b.accessKey, b.secretKey, "")),
+			credentials.NewStaticCredentialsProvider(c.accessKey, c.secretKey, "")),
 	)
 	if err != nil {
 		return nil, err
@@ -193,55 +192,80 @@ func newClient(ctx context.Context, b bucketInfo) (*s3.Client, error) {
 	return s3.NewFromConfig(cfg), nil
 }
 
-func readBucketInfo(path string) ([]bucketInfo, error) {
+func readCSV(path string, fields int) ([][]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	records, err := csv.NewReader(f).ReadAll()
+	r := csv.NewReader(f)
+	r.FieldsPerRecord = fields
+	return r.ReadAll()
+}
+
+func readCredentials(path string) (map[string]bucketCredentials, error) {
+	records, err := readCSV(path, 4)
+	if err != nil {
+		return nil, err
+	}
+	creds := make(map[string]bucketCredentials)
+	for i, rec := range records {
+		bucket := rec[0]
+		if _, ok := creds[bucket]; ok {
+			return nil, fmt.Errorf("%s:%d: duplicate bucket: %s", path, i+1, bucket)
+		}
+		creds[bucket] = bucketCredentials{
+			bucket:    bucket,
+			region:    rec[1],
+			accessKey: rec[2],
+			secretKey: rec[3],
+		}
+	}
+	return creds, nil
+}
+
+func readBucketInfo(path string) ([]bucketInfo, error) {
+	records, err := readCSV(path, 2)
 	if err != nil {
 		return nil, err
 	}
 	var buckets []bucketInfo
-	for i, rec := range records {
-		if len(rec) != 3 {
-			return nil, fmt.Errorf("%s:%d: expected 3 fields, got %d", path, i+1, len(rec))
-		}
-		rec0 := strings.Split(rec[0], ".")
-		if len(rec0) != 5 || rec0[1] != "s3" || rec0[3] != "amazonaws" || rec0[4] != "com" {
-			return nil, fmt.Errorf("%s:%d: unexpected bucket host: %s", path, i+1, rec[0])
-		}
-		name, region := rec0[0], rec0[2]
+	for _, rec := range records {
 		buckets = append(buckets, bucketInfo{
-			name:      name,
-			region:    region,
-			accessKey: rec[1],
-			secretKey: rec[2],
+			bucket: rec[0],
+			unit:   rec[1],
 		})
 	}
 	return buckets, nil
 }
 
 func main() {
-	var bucketsFile, offplot, addr string
+	var credentialsFile, bucketsFile, offplot, addr string
 	var poll time.Duration
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n\n"+
-			"Plots the entries created within the last %s in the S3 buckets given in\n"+
-			"a CSV file with lines of the form\n"+
-			"BUCKET.s3.REGION.amazonaws.com,ACCESS_KEY,SECRET_KEY\n"+
-			"using offplot (run via \"go run\") and serves the plots as a web page.\n\n"+
+			"Plots the entries created within the last %s by the systemd units in the\n"+
+			"S3 buckets given in a CSV file with lines of the form\n"+
+			"BUCKET,UNIT\n"+
+			"using offplot (run via \"go run\") and serves the plots as a web page.\n"+
+			"The S3 credentials are read from a CSV file with lines of the form\n"+
+			"BUCKET,REGION,ACCESS_KEY,SECRET_KEY\n\n"+
 			"Options:\n", os.Args[0], maxAge)
 		flag.PrintDefaults()
 	}
-	flag.StringVar(&bucketsFile, "buckets", "", "CSV file with buckets and credentials (required)")
+	flag.StringVar(&credentialsFile, "credentials", "", "CSV file with S3 credentials (required)")
+	flag.StringVar(&bucketsFile, "buckets", "", "CSV file with buckets and units (required)")
 	flag.StringVar(&offplot, "offplot", "", "Path to the offplot source directory (required)")
 	flag.StringVar(&addr, "addr", "localhost:8080", "HTTP listen address")
 	flag.DurationVar(&poll, "poll", 5*time.Minute, "Interval between S3 polls")
 	flag.Parse()
+	if credentialsFile == "" {
+		fmt.Fprintf(os.Stderr, "Error: CSV file with S3 credentials is required\n")
+		flag.Usage()
+		os.Exit(1)
+	}
 	if bucketsFile == "" {
-		fmt.Fprintf(os.Stderr, "Error: CSV file with buckets and credentials is required\n")
+		fmt.Fprintf(os.Stderr, "Error: CSV file with buckets and units is required\n")
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -251,6 +275,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	creds, err := readCredentials(credentialsFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading credentials: %s\n", err)
+		os.Exit(1)
+	}
 	buckets, err := readBucketInfo(bucketsFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading buckets: %s\n", err)
@@ -262,15 +291,20 @@ func main() {
 	updated := make(chan struct{}) // closed and replaced on every update of results
 	results := make([]bucketResult, len(buckets))
 	for i, b := range buckets {
-		results[i].Name = b.name
+		results[i].Name = b.bucket + " · " + b.unit
 	}
 
 	ctx := context.Background()
 	clients := make([]*s3.Client, len(buckets))
 	for i, b := range buckets {
-		clients[i], err = newClient(ctx, b)
+		c, ok := creds[b.bucket]
+		if !ok {
+			fmt.Fprintf(os.Stderr, "Error: no credentials for bucket %s\n", b.bucket)
+			os.Exit(1)
+		}
+		clients[i], err = newClient(ctx, c)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating S3 client for %s: %s\n", b.name, err)
+			fmt.Fprintf(os.Stderr, "Error creating S3 client for %s: %s\n", b.bucket, err)
 			os.Exit(1)
 		}
 	}
@@ -282,16 +316,16 @@ func main() {
 			for i, b := range buckets {
 				var png []byte
 				var stats []stat
-				keys, err := listKeys(ctx, clients[i], b.name, since)
+				keys, err := listKeys(ctx, clients[i], b.bucket, b.unit, since)
 				if err == nil {
 					if slices.Equal(keys, prevKeys[i]) {
 						continue
 					}
-					png, stats, err = plot(ctx, clients[i], b.name, keys, offplot)
+					png, stats, err = plot(ctx, clients[i], b.bucket, keys, offplot)
 				}
 				mu.Lock()
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error plotting %s: %s\n", b.name, err)
+					fmt.Fprintf(os.Stderr, "Error plotting %s: %s\n", results[i].Name, err)
 					prevKeys[i] = nil
 					results[i].Error = err.Error()
 				} else {
