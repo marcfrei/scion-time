@@ -28,7 +28,7 @@ import (
 
 const (
 	maxAge    = 24 * time.Hour
-	plotLimit = "1e-05"
+	plotLimit = "1.5e-05"
 )
 
 var pageTemplate = template.Must(template.New("page").Parse(`<!DOCTYPE html>
