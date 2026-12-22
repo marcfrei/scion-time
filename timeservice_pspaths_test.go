@@ -219,7 +219,7 @@ func TestHelpers(t *testing.T) {
 // stages: 10 symmetric stable paths, 5 paths that are symmetric on average but
 // oscillate by ±4.5 µs with a period of 570 s (as Thun's uplink 2), 15
 // asymmetric and 10 strongly asymmetric paths, a CTS offset that moves with
-// the clock, and one disturbed round.
+// the clock, one disturbed round, and every third pick rejected by the RTD gate.
 func TestQuickScanPipeline(t *testing.T) {
 	q := &pathScan{log: slog.Default(), k: 7, w: bufio.NewWriter(io.Discard), paths: map[string]*scanPath{}}
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -281,7 +281,7 @@ func TestQuickScanPipeline(t *testing.T) {
 					sp.rounds++
 					off := errAt(sp.fp, now) + clockOff(now) + 5000*rng.NormFloat64() + extra
 					q.pending = append(q.pending, scanPick{t: t0.Add(now), fp: sp.fp, round: q.round,
-						dwell: q.dwell, off: time.Duration(off), ok: true})
+						dwell: q.dwell, off: time.Duration(off), ok: (q.round+sp.id)%3 != 0})
 				}
 				addCTS(now + time.Second)
 				q.process()

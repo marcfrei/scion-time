@@ -167,11 +167,13 @@ func sampleVar(x []float64) float64 {
 	return v / float64(len(x)-1)
 }
 
+// loss is the share of rounds without a pick. A pick rejected by the RTD gate
+// is no loss: the path works, its packets were only slower than usual.
 func (sp *scanPath) loss() float64 {
 	if sp.rounds == 0 {
 		return 1
 	}
-	return 1 - float64(min(sp.hits, sp.rounds))/float64(sp.rounds)
+	return 1 - float64(min(sp.hits+sp.rejected, sp.rounds))/float64(sp.rounds)
 }
 
 type scanPick struct {
@@ -213,7 +215,7 @@ type pathScan struct {
 	testing     bool
 	testPicks   []scanPick
 	stageRounds int // rounds measured in the stages
-	hitRounds   int // of which with at least one accepted pick
+	hitRounds   int // of which with at least one pick
 	lastHit     int
 
 	paths     map[string]*scanPath
@@ -299,7 +301,7 @@ func runPreselectPaths(configFile string, opts pathScanOptions) {
 			q.mu.Lock()
 			pk.round, pk.dwell = q.round, q.dwell
 			q.pending = append(q.pending, pk)
-			if ok && !q.testing && q.lastHit != q.round {
+			if !q.testing && q.lastHit != q.round {
 				q.lastHit = q.round
 				q.hitRounds++
 			}
@@ -826,7 +828,7 @@ func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 		switch {
 		case sp.n == 0:
 			sp.out = "no data"
-		case si == 0 && 2*sp.hits < sp.rounds-1:
+		case si == 0 && 2*(sp.hits+sp.rejected) < sp.rounds-1:
 			sp.out = "loss"
 		case si > 0 && sp.loss() > quickScanMaxLoss:
 			sp.out = "loss"
