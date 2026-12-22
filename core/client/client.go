@@ -37,7 +37,7 @@ func init() {
 }
 
 func MeasureClockOffsetIP(ctx context.Context, log *slog.Logger,
-	ntpc *IPClient, localAddr, remoteAddr *net.UDPAddr) (
+	ntpc *IPClient, localAddr, remoteAddr *net.UDPAddr, offset time.Duration) (
 	ts time.Time, off time.Duration, err error) {
 	mtrcs := ipMetrics.Load()
 
@@ -52,7 +52,7 @@ func MeasureClockOffsetIP(ctx context.Context, log *slog.Logger,
 	}
 	deadline, deadlineSet := ctx.Deadline()
 	for range n {
-		t, o, e := ntpc.measureClockOffsetIP(ctx, mtrcs, localAddr, remoteAddr)
+		t, o, e := ntpc.measureClockOffsetIP(ctx, mtrcs, localAddr, remoteAddr, offset)
 		if e == nil {
 			ts, off, err = t, o, e
 			break
@@ -169,7 +169,7 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			}
 			deadline, deadlineSet := ctx.Deadline()
 			for range n {
-				t, o, e := ntpc.measureClockOffsetSCION(ctx, mtrcs, localAddr, remoteAddr, publicIP, p)
+				t, o, e := ntpc.measureClockOffsetSCION(ctx, mtrcs, localAddr, remoteAddr, publicIP, p, offset)
 				if e == nil {
 					ts, off, err = t, o, e
 					break
@@ -193,7 +193,7 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			)
 			msc <- measurements.Measurement{
 				Timestamp: ts,
-				Offset:    off + offset,
+				Offset:    off,
 				Error:     err,
 			}
 		}(ctx, log, mtrcs, ntpcs[i], localAddr, remoteAddr, publicIP, sps[i], offset)

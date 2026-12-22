@@ -129,8 +129,8 @@ func incFailures(c *SCIONClient) {
 }
 
 func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionClientMetrics,
-	localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, path snet.Path) (
-	timestamp time.Time, offset time.Duration, err error) {
+	localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, path snet.Path, offset time.Duration) (
+	time.Time, time.Duration, error) {
 	if c.Auth.Enabled && c.Auth.opt == nil {
 		c.Auth.opt = &slayers.EndToEndOption{}
 		c.Auth.opt.OptData = make([]byte, scion.PacketAuthOptDataLen)
@@ -707,6 +707,8 @@ exchanges:
 				t2 = sTxTime
 				t3 = cRxTime
 			}
+			// Convert server timestamps to the local time scale
+			t1, t2 = t1.Add(offset), t2.Add(offset)
 
 			err = ntp.ValidateResponseTimestamps(t0, t1, t2, t3)
 			if err != nil {

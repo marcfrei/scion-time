@@ -94,8 +94,8 @@ func (c *IPClient) InInterleavedMode() bool {
 }
 
 func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetrics,
-	localAddr, remoteAddr *net.UDPAddr) (
-	timestamp time.Time, offset time.Duration, err error) {
+	localAddr, remoteAddr *net.UDPAddr, offset time.Duration) (
+	time.Time, time.Duration, error) {
 	laddr, ok := netip.AddrFromSlice(localAddr.IP)
 	if !ok {
 		panic(errUnexpectedAddrType)
@@ -365,6 +365,8 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 				t2 = sTxTime
 				t3 = cRxTime
 			}
+			// Convert server timestamps to the local time scale
+			t1, t2 = t1.Add(offset), t2.Add(offset)
 
 			err = ntp.ValidateResponseTimestamps(t0, t1, t2, t3)
 			if err != nil {

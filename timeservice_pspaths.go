@@ -297,7 +297,7 @@ func runPreselectPaths(configFile string, opts pathScanOptions) {
 
 	for _, c := range clk.ntpcs {
 		c.Filter.OnPick = func(off, rtd, floor time.Duration, ok bool) {
-			pk := scanPick{t: time.Now(), fp: c.Path(), off: off + clk.offset, rtd: rtd, floor: floor, ok: ok}
+			pk := scanPick{t: time.Now(), fp: c.Path(), off: off, rtd: rtd, floor: floor, ok: ok}
 			q.mu.Lock()
 			pk.round, pk.dwell = q.round, q.dwell
 			q.pending = append(q.pending, pk)

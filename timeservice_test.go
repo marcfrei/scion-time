@@ -60,7 +60,7 @@ func TestTimeserviceNTSChrony(t *testing.T) {
 	c.Auth.NTSKEFetcher.Port = ntskePort
 	c.Auth.NTSKEFetcher.Log = log
 
-	_, _, err = client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr)
+	_, _, err = client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr, 0 /* offset */)
 	if err != nil {
 		t.Fatalf("failed to measure clock offset %v", err)
 	}

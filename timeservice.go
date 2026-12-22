@@ -253,11 +253,7 @@ func newNTPReferenceClockIP(
 
 func (c *ntpReferenceClockIP) MeasureClockOffset(ctx context.Context) (
 	time.Time, time.Duration, error) {
-	ts, off, err := client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr)
-	if err != nil {
-		return ts, off, err
-	}
-	return ts, off + c.offset, nil
+	return client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr, c.offset)
 }
 
 func configureSCIONClientNTS(c *client.SCIONClient, ntskeServer string, ntskeInsecureSkipVerify bool,
@@ -854,7 +850,7 @@ func runToolIP(localAddr, remoteAddr *snet.UDPAddr, dscp uint8,
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		ts, off, err := client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr)
+		ts, off, err := client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr, 0 /* offset */)
 		if err != nil {
 			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
 				slog.Any("remote", raddr), slog.Any("error", err))
