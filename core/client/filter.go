@@ -23,8 +23,9 @@ type sample struct {
 }
 
 type pick struct {
-	t   time.Time
-	rtd time.Duration
+	t        time.Time
+	off, rtd time.Duration
+	ok       bool
 }
 
 type Filter struct {
@@ -34,15 +35,19 @@ type Filter struct {
 
 	log          *slog.Logger
 	logCtx       context.Context
+	numPicks     int
 	maxRTDExcess time.Duration
 	epoch        uint64
 	buf          []sample
 	picks        []pick
 }
 
-func NewFilter(log *slog.Logger, size int, maxRTDExcess time.Duration) *Filter {
+func NewFilter(log *slog.Logger, size, numPicks int, maxRTDExcess time.Duration) *Filter {
 	if size < 1 {
 		panic("lucky packet window size must be >= 1")
+	}
+	if numPicks < 1 {
+		panic("number of lucky packets must be >= 1")
 	}
 	if maxRTDExcess <= 0 {
 		panic("lucky packet maximum round trip delay excess must be > 0")
@@ -50,6 +55,7 @@ func NewFilter(log *slog.Logger, size int, maxRTDExcess time.Duration) *Filter {
 	return &Filter{
 		log:          log,
 		logCtx:       context.Background(),
+		numPicks:     numPicks,
 		maxRTDExcess: maxRTDExcess,
 		buf:          make([]sample, 0, size),
 	}
@@ -59,7 +65,7 @@ func (f *Filter) Do(epoch uint64, cTx, sRx, sTx, cRx time.Time) (
 	offset time.Duration, err error) {
 	if f.epoch != epoch {
 		f.epoch = epoch
-		f.buf = f.buf[:0]
+		f.Reset()
 	}
 
 	f.buf = append(f.buf, sample{
@@ -76,7 +82,7 @@ func (f *Filter) Do(epoch uint64, cTx, sRx, sTx, cRx time.Time) (
 func (f *Filter) Flush(epoch uint64) (offset time.Duration, err error) {
 	if f.epoch != epoch {
 		f.epoch = epoch
-		f.buf = f.buf[:0]
+		f.Reset()
 	}
 
 	if len(f.buf) == 0 {
@@ -100,7 +106,8 @@ func (f *Filter) pickLucky() (time.Duration, error) {
 	for i != len(f.picks) && now.Sub(f.picks[i].t) > luckyPacketWindow {
 		i++
 	}
-	f.picks = append(f.picks[i:], pick{t: now, rtd: x.rtd})
+	off := ntp.ClockOffset(x.cTx, x.sRx, x.sTx, x.cRx)
+	f.picks = append(f.picks[i:], pick{t: now, off: off, rtd: x.rtd})
 	rtds := make([]time.Duration, len(f.picks))
 	for j, p := range f.picks {
 		rtds[j] = p.rtd
@@ -108,7 +115,6 @@ func (f *Filter) pickLucky() (time.Duration, error) {
 	slices.Sort(rtds)
 	floor := rtds[len(rtds)/10]
 
-	off := ntp.ClockOffset(x.cTx, x.sRx, x.sTx, x.cRx)
 	if f.log != nil {
 		f.log.LogAttrs(f.logCtx, slog.LevelInfo, "picked lucky packet",
 			slog.Duration("clock offset", off),
@@ -123,7 +129,19 @@ func (f *Filter) pickLucky() (time.Duration, error) {
 	if !ok {
 		return 0, errFilterRejected
 	}
-	return off, nil
+
+	f.picks[len(f.picks)-1].ok = true
+
+	best, n := f.picks[len(f.picks)-1], 0
+	for _, p := range slices.Backward(f.picks) {
+		if p.ok && n != f.numPicks {
+			if p.rtd < best.rtd {
+				best = p
+			}
+			n++
+		}
+	}
+	return best.off, nil
 }
 
 func (f *Filter) Reset() {

@@ -231,7 +231,7 @@ func configureIPClientNTS(c *client.IPClient, ntskeServer string, ntskeInsecureS
 
 func newNTPReferenceClockIP(
 	log *slog.Logger, localAddr, remoteAddr *net.UDPAddr, offset time.Duration, dscp uint8,
-	filterSize int, filterMaxRTDExcess time.Duration,
+	filterSize, filterPicks int, filterMaxRTDExcess time.Duration,
 	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockIP {
 	c := &ntpReferenceClockIP{
 		log:        log,
@@ -244,7 +244,7 @@ func newNTPReferenceClockIP(
 		DSCP:            dscp,
 		InterleavedMode: true,
 	}
-	c.ntpc.Filter = client.NewFilter(log, filterSize, filterMaxRTDExcess)
+	c.ntpc.Filter = client.NewFilter(log, filterSize, filterPicks, filterMaxRTDExcess)
 	if slices.Contains(authModes, authModeNTS) {
 		configureIPClientNTS(c.ntpc, ntskeServer, ntskeInsecureSkipVerify, log)
 	}
@@ -287,7 +287,7 @@ func configureSCIONClientNTS(c *client.SCIONClient, ntskeServer string, ntskeIns
 func newNTPReferenceClockSCION(
 	log *slog.Logger, cpc scion.ControlPlaneConnector,
 	localAddr, remoteAddr udp.UDPAddr, offset time.Duration, publicIP net.IP, dscp uint8,
-	filterSize int, filterMaxRTDExcess time.Duration,
+	filterSize, filterPicks int, filterMaxRTDExcess time.Duration,
 	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockSCION {
 	c := &ntpReferenceClockSCION{
 		log:        log,
@@ -302,7 +302,7 @@ func newNTPReferenceClockSCION(
 			DSCP:            dscp,
 			InterleavedMode: true,
 		}
-		c.ntpcs[i].Filter = client.NewFilter(log, filterSize, filterMaxRTDExcess)
+		c.ntpcs[i].Filter = client.NewFilter(log, filterSize, filterPicks, filterMaxRTDExcess)
 		if slices.Contains(authModes, authModeNTS) {
 			configureSCIONClientNTS(c.ntpcs[i], ntskeServer, ntskeInsecureSkipVerify,
 				cpc, localAddr, remoteAddr, publicIP, log)
@@ -397,7 +397,7 @@ func dscp(cfg svcConfig) uint8 {
 	return cfg.DSCP
 }
 
-func filterConfig(cfg svcConfig) (size int, maxRTDExcess time.Duration) {
+func filterConfig(cfg svcConfig) (size, picks int, maxRTDExcess time.Duration) {
 	const (
 		defaultFilterSize         = 64
 		defaultFilterMaxRTDExcess = 1 * time.Millisecond
@@ -407,6 +407,10 @@ func filterConfig(cfg svcConfig) (size int, maxRTDExcess time.Duration) {
 	if size == 0 {
 		size = defaultFilterSize
 	}
+	// The PI controller corrects a share KP of the clock offset per round. Using
+	// an offset for up to 0.02/KP rounds does not affect its stability.
+	kp, _ := piControllerConfig(cfg)
+	picks = max(1, int(0.02/kp))
 	maxRTDExcess = timemath.Duration(cfg.FilterMaxRTDExcess)
 	if maxRTDExcess == 0 {
 		maxRTDExcess = defaultFilterMaxRTDExcess
@@ -614,7 +618,7 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 	publicIP := scionPublicIP(cfg.SCIONPublicAddr)
 
 	dscp := dscp(cfg)
-	filterSize, filterMaxRTDExcess := filterConfig(cfg)
+	filterSize, filterPicks, filterMaxRTDExcess := filterConfig(cfg)
 	ipLocalAddr := &net.UDPAddr{
 		IP:   localAddr.Host.IP,
 		Port: 0,
@@ -679,14 +683,14 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 			refClocks = append(refClocks, newNTPReferenceClockSCION(log,
 				controlPlaneConnectorFromConfig(cfg),
 				udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), offset,
-				publicIP, dscp, filterSize, filterMaxRTDExcess,
+				publicIP, dscp, filterSize, filterPicks, filterMaxRTDExcess,
 				cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 			))
 			dstIAs = append(dstIAs, remoteAddr.IA)
 		} else {
 			refClocks = append(refClocks, newNTPReferenceClockIP(log,
 				ipLocalAddr, remoteAddr.Host, offset,
-				dscp, filterSize, filterMaxRTDExcess,
+				dscp, filterSize, filterPicks, filterMaxRTDExcess,
 				cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 			))
 		}
@@ -704,7 +708,7 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 		peerClocks = append(peerClocks, newNTPReferenceClockSCION(log,
 			controlPlaneConnectorFromConfig(cfg),
 			udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr),
-			0 /* offset */, publicIP, dscp, filterSize, filterMaxRTDExcess,
+			0 /* offset */, publicIP, dscp, filterSize, filterPicks, filterMaxRTDExcess,
 			cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 		))
 		dstIAs = append(dstIAs, remoteAddr.IA)
