@@ -331,12 +331,8 @@ func (c *ntpReferenceClockSCION) MeasureClockOffset(ctx context.Context) (
 			}
 		}
 	}
-	ts, off, err := client.MeasureClockOffsetSCION(
-		ctx, c.log, c.ntpcs[:], c.localAddr, c.remoteAddr, c.publicIP, ps)
-	if err != nil {
-		return ts, off, err
-	}
-	return ts, off + c.offset, nil
+	return client.MeasureClockOffsetSCION(
+		ctx, c.log, c.ntpcs[:], c.localAddr, c.remoteAddr, c.publicIP, ps, c.offset)
 }
 
 func loadConfig(configFile string) svcConfig {
@@ -921,7 +917,7 @@ func runToolSCION(daemonAddr, apiAddr, topoFile, certsDir, dispatcherMode string
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		ts, off, err := client.MeasureClockOffsetSCION(ctx, log,
-			[]*client.SCIONClient{c}, laddr, raddr, publicIP, ps)
+			[]*client.SCIONClient{c}, laddr, raddr, publicIP, ps, 0 /* offset */)
 		if err != nil {
 			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
 				slog.Any("remote", raddr), slog.Any("error", err))

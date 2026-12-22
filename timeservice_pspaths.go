@@ -520,7 +520,7 @@ func (q *pathScan) measure(b []*scanPath, d time.Duration) error {
 		if len(ps) != 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), q.timeout)
 			_, _, _ = client.MeasureClockOffsetSCION(ctx, q.log, q.clk.ntpcs[:],
-				q.clk.localAddr, q.clk.remoteAddr, q.clk.publicIP, ps)
+				q.clk.localAddr, q.clk.remoteAddr, q.clk.publicIP, ps, q.clk.offset)
 			cancel()
 		}
 		q.process()

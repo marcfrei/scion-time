@@ -25,7 +25,6 @@ type ReferenceClockClient struct {
 
 var (
 	errNoPath             = errors.New("failed to measure clock offset: no path")
-	errNoMeasurement      = errors.New("failed to measure clock offset: no successful measurement")
 	errUnexpectedAddrType = errors.New("unexpected address type")
 
 	ipMetrics    atomic.Pointer[ipClientMetrics]
@@ -71,40 +70,22 @@ func MeasureClockOffsetIP(ctx context.Context, log *slog.Logger,
 	return
 }
 
-func collectMeasurements(ctx context.Context, ms []measurements.Measurement, msc chan measurements.Measurement) int {
-	i := 0
+func collectMeasurements(ms []measurements.Measurement, msc chan measurements.Measurement) {
 	j := 0
-	n := len(ms)
-loop:
-	for i != n {
-		select {
-		case m := <-msc:
-			if m.Error == nil {
-				if j != n {
-					ms[j] = m
-					j++
-				}
-			}
-			i++
-		case <-ctx.Done():
-			break loop
+	for range ms {
+		m := <-msc
+		if m.Error == nil {
+			ms[j] = m
+			j++
 		}
 	}
-	for j != n {
-		ms[j] = measurements.Measurement{}
-		j++
-	}
-	go func(n int) { // drain channel
-		for n != 0 {
-			<-msc
-			n--
-		}
-	}(n - i)
-	return j
+	// Failed measurements count as offset 0
+	clear(ms[j:])
 }
 
 func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
-	ntpcs []*SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, ps []snet.Path) (
+	ntpcs []*SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, ps []snet.Path,
+	offset time.Duration) (
 	time.Time, time.Duration, error) {
 	mtrcs := scionMetrics.Load()
 
@@ -169,7 +150,8 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			continue
 		}
 		go func(ctx context.Context, log *slog.Logger, mtrcs *scionClientMetrics,
-			ntpc *SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, p snet.Path) {
+			ntpc *SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, p snet.Path,
+			offset time.Duration) {
 			var err error
 			var ts time.Time
 			var off time.Duration
@@ -211,16 +193,13 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			)
 			msc <- measurements.Measurement{
 				Timestamp: ts,
-				Offset:    off,
+				Offset:    off + offset,
 				Error:     err,
 			}
-		}(ctx, log, mtrcs, ntpcs[i], localAddr, remoteAddr, publicIP, sps[i])
+		}(ctx, log, mtrcs, ntpcs[i], localAddr, remoteAddr, publicIP, sps[i], offset)
 	}
-	n := collectMeasurements(ctx, ms, msc)
-	if n == 0 {
-		return time.Time{}, 0, errNoMeasurement
-	}
-	m := measurements.FaultTolerantMidpoint(ms[:n])
+	collectMeasurements(ms, msc)
+	m := measurements.FaultTolerantMidpoint(ms)
 	return m.Timestamp, m.Offset, m.Error
 }
 
@@ -251,5 +230,5 @@ func (c *ReferenceClockClient) MeasureClockOffsets(ctx context.Context,
 			}
 		}(ctx, refclk)
 	}
-	collectMeasurements(context.Background(), ms, msc)
+	collectMeasurements(ms, msc)
 }
