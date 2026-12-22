@@ -182,6 +182,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 		localIP = publicIP
 	}
 
+	remoteAddr = remoteAddr.Clone()
 	var ntskeData ntske.Data
 	if c.Auth.NTSEnabled {
 		ntskeData, err = c.Auth.NTSKEFetcher.FetchData(ctx)
