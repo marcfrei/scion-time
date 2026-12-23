@@ -15,7 +15,7 @@ import (
 // direction, or a timestamp error in a single direction, then contributes at
 // most maxRTDExcess/2 to an accepted clock offset. Unlike the minimum, the
 // percentile is not shifted by a single sample with such an error.
-const luckyPacketWindow = 5 * time.Minute
+const luckyPacketWindow = 1 * time.Hour
 
 type sample struct {
 	cTx, sRx, sTx, cRx time.Time
