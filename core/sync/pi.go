@@ -81,7 +81,7 @@ type PIController struct {
 	LogLevel slog.Level
 
 	running bool
-	p, i    float64
+	i       float64
 }
 
 func (c *PIController) Do(offset time.Duration) {
@@ -94,19 +94,18 @@ func (c *PIController) Do(offset time.Duration) {
 		c.running = true
 	}
 
-	c.i = min(max(-maxFreq, c.i+c.p*c.KI), maxFreq)
-
 	if c.StepThreshold != 0 && offset.Abs() >= c.StepThreshold {
 		log.LogAttrs(ctx, c.LogLevel, "adjusting clock",
 			slog.Duration("offset", offset))
 		c.Clock.Step(offset)
-		c.p = 0
+		c.Clock.SetFrequency(c.i)
 		return
 	}
 
-	c.p = offset.Seconds() * c.KP
-	freq := min(max(-maxFreq, c.i+c.p), maxFreq)
+	p := offset.Seconds() * c.KP
+	freq := min(max(-maxFreq, c.i+p), maxFreq)
 	log.LogAttrs(ctx, c.LogLevel, "adjusting clock frequency",
 		slog.Float64("frequency", freq))
 	c.Clock.SetFrequency(freq)
+	c.i = min(max(-maxFreq, c.i+p*c.KI), maxFreq)
 }
