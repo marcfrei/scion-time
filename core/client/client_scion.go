@@ -231,6 +231,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 	if reference != c.prev.reference || pathFingerprint != c.prev.path {
 		if c.Filter != nil {
 			c.Filter.Reset()
+			c.Filter.via = pathFingerprint
 		}
 		c.prev.reference = reference
 		c.prev.path = pathFingerprint
