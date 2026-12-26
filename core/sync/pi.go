@@ -63,25 +63,20 @@ type PIController struct {
 	// Clock to be adjusted.
 	Clock Clock
 
-	// Ratio (gain factor) of the proportional control output value (applied to
-	// the measured offset).
+	// Proportional gain applied to the measured offset in seconds.
 	KP float64
 
-	// Ratio of the integral control output value. The integral value is applied
-	// by reverting only a part of the previous adjustment. This ratio defines the
-	// part of the previous adjustment that is to be kept. That means, that the
-	// size of the integral control output depends on both of the configurable
-	// ratios of the PI controller.
+	// Fraction of the frequency change kept for the next update.
 	KI float64
 
-	// Offset threshold indicating that, if reached, a clock step is to be applied.
+	// Minimum absolute offset for a clock step. Zero disables steps.
 	StepThreshold time.Duration
 
 	// Level of the log messages on clock adjustments.
 	LogLevel slog.Level
 
 	running bool
-	i       float64
+	i       float64 // learned frequency
 }
 
 func (c *PIController) Do(offset time.Duration) {
@@ -90,7 +85,7 @@ func (c *PIController) Do(offset time.Duration) {
 
 	maxFreq := c.Clock.MaxFrequency()
 	if !c.running {
-		c.i = c.Clock.Frequency()
+		c.i = min(max(-maxFreq, c.Clock.Frequency()), maxFreq)
 		c.running = true
 	}
 
@@ -102,10 +97,9 @@ func (c *PIController) Do(offset time.Duration) {
 		return
 	}
 
-	p := offset.Seconds() * c.KP
-	freq := min(max(-maxFreq, c.i+p), maxFreq)
+	freq := min(max(-maxFreq, c.i+offset.Seconds()*c.KP), maxFreq)
 	log.LogAttrs(ctx, c.LogLevel, "adjusting clock frequency",
-		slog.Float64("frequency", freq))
+		slog.Duration("offset", offset), slog.Float64("frequency", freq))
 	c.Clock.SetFrequency(freq)
-	c.i = min(max(-maxFreq, c.i+p*c.KI), maxFreq)
+	c.i += (freq - c.i) * c.KI
 }

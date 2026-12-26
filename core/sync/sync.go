@@ -24,6 +24,8 @@ type Config struct {
 	PeerClockCutoff      time.Duration
 	SyncTimeout          time.Duration
 	SyncInterval         time.Duration
+
+	StepOnlyAtStart bool
 }
 
 type localReferenceClock struct{}
@@ -91,6 +93,7 @@ func Run(log *slog.Logger, cfg Config, adj *PIController,
 		Help: metrics.SyncCorrH,
 	})
 	corrGauge.Set(0)
+	stepThreshold := adj.StepThreshold
 	for {
 		go func() {
 			var refClkOff time.Duration
@@ -133,7 +136,11 @@ func Run(log *slog.Logger, cfg Config, adj *PIController,
 		case refClkOk && peerClkOk:
 			corr = timemath.Midpoint(refClkCorr, peerClkCorr)
 		}
-		log.LogAttrs(ctx, slog.LevelInfo, "correcting clock",
+		level := slog.LevelInfo
+		if stepThreshold != 0 && corr.Abs() >= stepThreshold {
+			level = slog.LevelWarn
+		}
+		log.LogAttrs(ctx, level, "correcting clock",
 			slog.Float64("corr", corr.Seconds()),
 			slog.Bool("refClkOk", refClkOk),
 			slog.Float64("refClkOff", refClkOff.Seconds()),
@@ -144,6 +151,9 @@ func Run(log *slog.Logger, cfg Config, adj *PIController,
 			slog.Float64("peerClkCorr", peerClkCorr.Seconds()),
 			slog.Float64("peerClkMaxCorr", float64(peerClkMaxCorr)/1e9))
 		adj.Do(corr)
+		if cfg.StepOnlyAtStart && corr != 0 && corr.Abs() < adj.StepThreshold/4 {
+			adj.StepThreshold = 0
+		}
 		corrGauge.Set(float64(corr))
 		time.Sleep(cfg.SyncInterval)
 	}

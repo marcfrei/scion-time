@@ -816,6 +816,7 @@ func runClient(configFile string) {
 	}
 
 	syncCfg := syncConfig(cfg)
+	syncCfg.StepOnlyAtStart = true
 	kp, ki := piControllerConfig(cfg)
 
 	adj := &sync.PIController{
