@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -19,6 +20,7 @@ var maxFrequency = unixutil.FreqFromScaledPPM(32768000)
 type AdjustableClock struct {
 	log     *slog.Logger
 	clockID int32
+	maxFreq float64
 	epoch   *atomic.Uint64
 }
 
@@ -26,6 +28,7 @@ func NewAdjustableClock(log *slog.Logger, dev string) *AdjustableClock {
 	c := &AdjustableClock{
 		log:     log,
 		clockID: unix.CLOCK_REALTIME,
+		maxFreq: maxFrequency,
 	}
 	if dev != "" {
 		fd, err := unix.Open(dev, unix.O_RDWR, 0)
@@ -34,6 +37,18 @@ func NewAdjustableClock(log *slog.Logger, dev string) *AdjustableClock {
 				slog.String("dev", dev), slog.Any("error", err))
 		}
 		c.clockID = (^int32(fd) << 3) | 3
+		// The kernel rejects frequencies above the limit of the device.
+		var caps unix.PtpClockCaps
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd),
+			unix.PTP_CLOCK_GETCAPS, uintptr(unsafe.Pointer(&caps)))
+		if errno != 0 {
+			logbase.Fatal(log, "failed to get clock capabilities",
+				slog.String("dev", dev), slog.Any("error", errno))
+		}
+		if caps.Max_adj <= 0 {
+			logbase.Fatal(log, "clock is not adjustable", slog.String("dev", dev))
+		}
+		c.maxFreq = min(c.maxFreq, float64(caps.Max_adj)*1e-9)
 	}
 	var err error
 	c.epoch, err = timebase.ClockEpoch(c.clockID)
@@ -45,7 +60,7 @@ func NewAdjustableClock(log *slog.Logger, dev string) *AdjustableClock {
 }
 
 func (c *AdjustableClock) MaxFrequency() float64 {
-	return maxFrequency
+	return c.maxFreq
 }
 
 func (c *AdjustableClock) Frequency() float64 {
