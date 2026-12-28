@@ -80,7 +80,10 @@ func collectMeasurements(ms []measurements.Measurement, msc chan measurements.Me
 		}
 	}
 	// Failed measurements count as offset 0
-	clear(ms[j:])
+	now := time.Now().UTC()
+	for i := j; i != len(ms); i++ {
+		ms[i] = measurements.Measurement{Timestamp: now}
+	}
 }
 
 func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,

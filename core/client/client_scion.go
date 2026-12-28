@@ -423,7 +423,7 @@ exchanges:
 			oob = oob[:cap(oob)]
 			n, oobn, flags, lastHop, err := conn.ReadMsgUDPAddrPort(buf, oob)
 			if err != nil {
-				if readDeadline.Before(deadline) && errors.Is(err, os.ErrDeadlineExceeded) {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "exchange timed out",
 						slog.String("via", pathFingerprint))
 					incFailures(c)
@@ -448,9 +448,6 @@ exchanges:
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Any("error", err))
 					numRetries++
 					continue
-				}
-				if errors.Is(err, os.ErrDeadlineExceeded) {
-					c.prev.timestamps.set = false
 				}
 				incFailures(c)
 				return time.Time{}, 0, err

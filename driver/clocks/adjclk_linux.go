@@ -30,7 +30,7 @@ func NewAdjustableClock(log *slog.Logger, dev string) *AdjustableClock {
 		clockID: unix.CLOCK_REALTIME,
 		maxFreq: maxFrequency,
 	}
-	if dev != "" {
+	if dev != "" && dev != "CLOCK_REALTIME" {
 		fd, err := unix.Open(dev, unix.O_RDWR, 0)
 		if err != nil {
 			logbase.Fatal(log, "failed to open clock device",
