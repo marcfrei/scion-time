@@ -104,7 +104,7 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			continue
 		}
 		for j := range len(ps) {
-			if p := ps[j]; snet.Fingerprint(pathInterfaces(p)).String() == pfp {
+			if p := ps[j]; PathFingerprint(p) == pfp {
 				ps[j] = ps[len(ps)-1]
 				ps = ps[:len(ps)-1]
 				prevps[i] = p
@@ -156,7 +156,7 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			var ts time.Time
 			var off time.Duration
 			var n int
-			via := snet.Fingerprint(pathInterfaces(p)).String()
+			via := PathFingerprint(p)
 			log.LogAttrs(ctx, slog.LevelDebug, "measuring clock offset",
 				slog.Any("to", remoteAddr),
 				slog.String("via", via),

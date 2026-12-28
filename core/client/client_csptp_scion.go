@@ -343,7 +343,7 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 	var n int
 
 	reference := remoteAddr.IA.String() + "," + remoteAddr.Host.String()
-	pathFingerprint := snet.Fingerprint(pathInterfaces(path)).String()
+	pathFingerprint := PathFingerprint(path)
 
 	reqmsg := csptpSyncRequest(c.sequenceID)
 

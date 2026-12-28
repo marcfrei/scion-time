@@ -226,7 +226,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 	))
 
 	reference := remoteAddr.IA.String() + "," + remoteAddr.Host.String()
-	pathFingerprint := snet.Fingerprint(pathInterfaces(path)).String()
+	pathFingerprint := PathFingerprint(path)
 
 	if reference != c.prev.reference || pathFingerprint != c.prev.path {
 		if c.Filter != nil {
