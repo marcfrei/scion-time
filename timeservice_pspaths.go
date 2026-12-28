@@ -259,7 +259,7 @@ func runPreselectPaths(configFile string, opts pathScanOptions) {
 		log:      log,
 		clk:      clk,
 		clock:    clock,
-		adj:      &sync.PIController{Clock: clock, KP: kp, KI: ki, StepThreshold: sync.PIControllerDefaultStepThreshold},
+		adj:      &sync.PIController{Clock: clock, KP: kp, KI: ki},
 		interval: syncCfg.SyncInterval,
 		timeout:  syncCfg.SyncTimeout,
 		k:        len(clk.ntpcs),

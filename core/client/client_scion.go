@@ -254,7 +254,7 @@ exchanges:
 		ntpreq := ntp.Packet{}
 		ntpreq.SetVersion(ntp.VersionMax)
 		ntpreq.SetMode(ntp.ModeClient)
-		if c.InterleavedMode && c.prev.timestamps.set {
+		if c.InterleavedMode && c.prev.timestamps.set && c.prev.timestamps.epoch == epoch {
 			interleavedReq = true
 			ntpreq.OriginTime = c.prev.timestamps.sRx
 			ntpreq.ReceiveTime = c.prev.timestamps.cRx

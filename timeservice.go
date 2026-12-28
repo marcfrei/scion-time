@@ -4,12 +4,15 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -447,12 +450,6 @@ func clockDevice(dev string) string {
 	return dev
 }
 
-// checkClocks ensures that the reference clocks measure the synchronized
-// clock. NTP reference clocks and SCION peers measure the clock that
-// timestamps packets on the local address, and so do the clients of a server;
-// local reference clocks measure CLOCK_REALTIME. PHC sync without offset
-// between CLOCK_REALTIME and a PTP hardware clock makes the two equivalent,
-// but it must not steer the synchronized clock.
 func checkClocks(log *slog.Logger, cfg svcConfig, localAddr *snet.UDPAddr, server bool) {
 	netRefClks := len(cfg.NTPReferenceClocks) != 0 || len(cfg.SCIONPeers) != 0
 	localRefClks := len(cfg.MBGReferenceClocks) != 0 || len(cfg.PHCReferenceClocks) != 0 ||
@@ -467,43 +464,59 @@ func checkClocks(log *slog.Logger, cfg svcConfig, localAddr *snet.UDPAddr, serve
 		logbase.Fatal(log, "failed to open timestamping clock",
 			slog.String("iface", iface), slog.Any("error", err))
 	}
-	tsDev := clockDevice(tsclk.Device())
-	syncDev := clockDevice(cfg.SyncClock)
-	name := func(dev string) string {
-		if dev == "" {
-			return "CLOCK_REALTIME"
-		}
-		return dev
+	var phcRefDevs []string
+	for _, c := range cfg.PHCReferenceClocks {
+		dev, _, _ := strings.Cut(c, ",")
+		phcRefDevs = append(phcRefDevs, clockDevice(dev))
 	}
-	var phcSyncDev string
-	if t := strings.Split(cfg.PHCSync, ","); len(t) >= 3 {
-		// PHC sync steers clock t[1] to follow clock t[0] with an offset of
-		// t[2] seconds
+	syncDev, tsDev := clockDevice(cfg.SyncClock), clockDevice(tsclk.Device())
+	err = validateClocks(syncDev, tsDev, cfg.PHCSync, phcRefDevs,
+		netRefClks, localRefClks, server, syncConfig(cfg).SyncInterval)
+	if err != nil {
+		logbase.Fatal(log, "invalid clock configuration",
+			slog.String("sync_clock", cmp.Or(syncDev, "CLOCK_REALTIME")),
+			slog.String("timestamping_clock", cmp.Or(tsDev, "CLOCK_REALTIME")),
+			slog.String("phc_sync", cfg.PHCSync),
+			slog.Any("error", err))
+	}
+}
+
+func validateClocks(syncDev, tsDev, phcSync string, phcRefDevs []string,
+	netRefClks, localRefClks, server bool, syncInterval time.Duration) error {
+	follower, inLoop := syncDev, false
+	if t := strings.Split(phcSync, ","); len(t) == 5 { // checked by service.StartPHCSync
 		src, dst := clockDevice(t[0]), clockDevice(t[1])
 		if dst == syncDev {
-			logbase.Fatal(log, "synchronized clock is steered by PHC sync",
-				slog.String("sync_clock", name(syncDev)))
+			return errors.New("synchronized clock is steered by PHC sync")
 		}
-		if o, err := strconv.Atoi(t[2]); err == nil && o == 0 {
-			phcSyncDev = src
-			if phcSyncDev == "" {
-				phcSyncDev = dst
-			}
+		if slices.Contains(phcRefDevs, dst) {
+			return errors.New("PHC reference clock is steered by PHC sync")
+		}
+		offset, _ := strconv.Atoi(t[2])
+		pollExp, _ := strconv.Atoi(t[3])
+		stepThreshold, _ := strconv.Atoi(t[4])
+		if src == syncDev && offset == 0 && stepThreshold > 0 {
+			follower = dst
+			inLoop = math.Ldexp(1, pollExp) <= syncInterval.Seconds()
 		}
 	}
-	same := func(a, b string) bool {
-		return a == b || a == "" && b == phcSyncDev || b == "" && a == phcSyncDev
+	if slices.Contains(phcRefDevs, syncDev) {
+		return errors.New("PHC reference clock is the synchronized clock")
 	}
-	if (netRefClks || server && localRefClks) && !same(tsDev, syncDev) {
-		logbase.Fatal(log, "synchronized clock differs from timestamping clock",
-			slog.String("sync_clock", name(syncDev)),
-			slog.String("timestamping_clock", name(tsDev)))
+	if netRefClks && tsDev != syncDev {
+		return errors.New("NTP reference clocks and peers require sync_clock to be the timestamping clock")
 	}
-	if localRefClks && !same("", syncDev) {
-		logbase.Fatal(log, "synchronized clock differs from local reference clocks",
-			slog.String("sync_clock", name(syncDev)),
-			slog.String("reference_clocks", name("")))
+	if localRefClks && syncDev != "" && !(netRefClks && follower == "" && inLoop) {
+		if netRefClks {
+			return errors.New("local reference clocks require phc_sync from sync_clock to CLOCK_REALTIME " +
+				"without offset, with steps, and at least once per sync interval")
+		}
+		return errors.New("local reference clocks require sync_clock to be CLOCK_REALTIME")
 	}
+	if server && tsDev != syncDev && tsDev != follower {
+		return errors.New("timestamping clock requires phc_sync from sync_clock without offset and with steps")
+	}
+	return nil
 }
 
 func syncConfig(cfg svcConfig) sync.Config {
