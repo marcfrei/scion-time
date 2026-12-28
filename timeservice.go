@@ -80,7 +80,6 @@ type svcConfig struct {
 	SCIONDispatcherMode     string            `toml:"scion_dispatcher_mode,omitempty"`
 	SCIONPublicAddr         string            `toml:"scion_public_address,omitempty"`
 	SCIONPaths              []string          `toml:"scion_paths,omitempty"`
-	RemoteAddr              string            `toml:"remote_address,omitempty"`
 	MBGReferenceClocks      []string          `toml:"mbg_reference_clocks,omitempty"`
 	PHCReferenceClocks      []string          `toml:"phc_reference_clocks,omitempty"`
 	SHMReferenceClocks      []string          `toml:"shm_reference_clocks,omitempty"`
@@ -1065,7 +1064,7 @@ func runDRKeyDemo(daemonAddr, apiAddr, topoFile, certsDir string,
 			fmt.Fprintln(os.Stderr, "Error fetching host-AS key:", err)
 			return
 		}
-		t0 := time.Now()
+		t0 := time.Now().UTC()
 		serverKey, err := scion.DeriveHostHostKey(hostASKey, clientAddr.Host.IP.String())
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Error deriving host-host key:", err)
@@ -1085,7 +1084,7 @@ func runDRKeyDemo(daemonAddr, apiAddr, topoFile, certsDir string,
 			SrcHost:  serverAddr.Host.IP.String(),
 			DstHost:  clientAddr.Host.IP.String(),
 		}
-		t0 := time.Now()
+		t0 := time.Now().UTC()
 		clientKey, err := cp.FetchHostHostKey(ctx, hostHostMeta)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Error fetching host-host key:", err)

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"io"
 	"log/slog"
 	"math"
@@ -109,7 +110,7 @@ func TestCutoff(t *testing.T) {
 		steep = append(steep, testScanPath(i%5, 2+i/5, 1+i%3, e))
 	}
 	sortAbs := func(ps []*scanPath) {
-		slices.SortFunc(ps, func(a, b *scanPath) int { return cmpFloat(absMean(a), absMean(b)) })
+		slices.SortFunc(ps, func(a, b *scanPath) int { return cmp.Compare(absMean(a), absMean(b)) })
 	}
 	sortAbs(similar)
 	sortAbs(steep)

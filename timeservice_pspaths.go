@@ -9,6 +9,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -845,7 +846,7 @@ func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 	if opts.maxErr > 0 {
 		bound = float64(opts.maxErr)
 	} else {
-		slices.SortFunc(in, func(a, b *scanPath) int { return cmpFloat(absMean(a), absMean(b)) })
+		slices.SortFunc(in, func(a, b *scanPath) int { return cmp.Compare(absMean(a), absMean(b)) })
 		n, _, _ := cutoff(in, q.k, opts, absMean)
 		var u []float64
 		for _, sp := range in {
@@ -864,7 +865,7 @@ func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 	}
 	in = q.inRace()
 	slices.SortFunc(in, func(a, b *scanPath) int {
-		return cmpFloat(absMean(a), absMean(b))
+		return cmp.Compare(absMean(a), absMean(b))
 	})
 	if len(in) <= limit {
 		return
@@ -876,16 +877,6 @@ func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 			sp.out = "cap"
 		}
 	}
-}
-
-func cmpFloat(a, b float64) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	}
-	return 0
 }
 
 // expectedError estimates how far from symmetric and stable the paths are
@@ -965,7 +956,7 @@ func resilience(pool, cands []*scanPath, remain int, err func(*scanPath) float64
 	all := append(slices.Clone(pool), cands...)
 	common := shared(all)
 	cands = slices.Clone(cands)
-	slices.SortFunc(cands, func(a, b *scanPath) int { return cmpFloat(err(a), err(b)) })
+	slices.SortFunc(cands, func(a, b *scanPath) int { return cmp.Compare(err(a), err(b)) })
 	for {
 		var ifaces []snet.PathInterface
 		for _, sp := range append(slices.Clone(pool), added...) {
@@ -1022,7 +1013,7 @@ func hops(ifaces []snet.PathInterface) string {
 func selectPool(in []*scanPath, k int, opts pathScanOptions) (pool, added []*scanPath, weak []snet.PathInterface) {
 	score := func(sp *scanPath) float64 { return sp.score() }
 	in = slices.Clone(in)
-	slices.SortFunc(in, func(a, b *scanPath) int { return cmpFloat(a.score(), b.score()) })
+	slices.SortFunc(in, func(a, b *scanPath) int { return cmp.Compare(a.score(), b.score()) })
 	var n int
 	var ceiling float64
 	if opts.maxErr > 0 {
@@ -1065,7 +1056,7 @@ func (q *pathScan) finish(opts pathScanOptions) error {
 		return fmt.Errorf("only %d paths qualify, fewer than %d", len(in), opts.minPool)
 	}
 	pool, added, weak := selectPool(in, q.k, opts)
-	slices.SortFunc(in, func(a, b *scanPath) int { return cmpFloat(a.score(), b.score()) })
+	slices.SortFunc(in, func(a, b *scanPath) int { return cmp.Compare(a.score(), b.score()) })
 	ee := expectedError(pool, q.k, func(sp *scanPath) float64 { return sp.score() })
 	spof := shared(pool)
 
