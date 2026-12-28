@@ -233,7 +233,7 @@ func StartNTLMCSSync(log *slog.Logger, config string) {
 			slog.Int("count", n))
 	}
 
-	clockID := (^int32(fd) << 3) | 3
+	clockID := unix.FdToClockID(fd)
 	calc := newNTLMCSCalculator(initialDriftPPB)
 
 	log.LogAttrs(context.Background(), slog.LevelInfo,

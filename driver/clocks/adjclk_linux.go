@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -36,14 +35,12 @@ func NewAdjustableClock(log *slog.Logger, dev string) *AdjustableClock {
 			logbase.Fatal(log, "failed to open clock device",
 				slog.String("dev", dev), slog.Any("error", err))
 		}
-		c.clockID = (^int32(fd) << 3) | 3
+		c.clockID = unix.FdToClockID(fd)
 		// The kernel rejects frequencies above the limit of the device.
-		var caps unix.PtpClockCaps
-		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd),
-			unix.PTP_CLOCK_GETCAPS, uintptr(unsafe.Pointer(&caps)))
-		if errno != 0 {
+		caps, err := unix.IoctlPtpClockGetcaps(fd)
+		if err != nil {
 			logbase.Fatal(log, "failed to get clock capabilities",
-				slog.String("dev", dev), slog.Any("error", errno))
+				slog.String("dev", dev), slog.Any("error", err))
 		}
 		if caps.Max_adj <= 0 {
 			logbase.Fatal(log, "clock is not adjustable", slog.String("dev", dev))

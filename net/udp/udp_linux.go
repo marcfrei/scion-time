@@ -180,7 +180,7 @@ func NewTimestampingClock(iface string, index int) (*TimestampingClock, error) {
 	if err != nil {
 		return nil, err
 	}
-	clockID := (^int32(fd) << 3) | 3
+	clockID := unix.FdToClockID(fd)
 	epoch, err := timebase.ClockEpoch(clockID)
 	if err != nil {
 		_ = unix.Close(fd)
