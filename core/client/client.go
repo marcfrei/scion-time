@@ -19,6 +19,14 @@ type ReferenceClock interface {
 	MeasureClockOffset(ctx context.Context) (time.Time, time.Duration, error)
 }
 
+// After a first response, a single exchange of a burst times out after
+// exchangeTimeoutRTTs times the last round trip time, at least
+// exchangeTimeoutMin.
+const (
+	exchangeTimeoutMin  = 100 * time.Millisecond
+	exchangeTimeoutRTTs = 4
+)
+
 type ReferenceClockClient struct {
 	numOpsInProgress uint32
 }

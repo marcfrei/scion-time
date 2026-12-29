@@ -33,11 +33,6 @@ import (
 	"example.com/scion-time/net/udp"
 )
 
-const (
-	exchangeTimeoutMin  = 100 * time.Millisecond
-	exchangeTimeoutRTTs = 4
-)
-
 type SCIONClient struct {
 	Log             *slog.Logger
 	DSCP            uint8

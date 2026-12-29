@@ -167,9 +167,11 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 	}
 
 	var txid uint32
+	var lastRTT time.Duration
 	var lastRxTime time.Time
 	buf := make([]byte, ntp.PacketLen)
 	oob := make([]byte, udp.TimestampLen())
+exchanges:
 	for {
 		epoch := c.tsclk.Epoch()
 		cTxTime0 := c.tsclk.Now()
@@ -221,6 +223,20 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 			mtrcs.reqsSentInterleaved.Inc()
 		}
 
+		// After a first response, time out single exchanges so that a lost
+		// packet does not stall sampling until the deadline.
+		readDeadline := deadline
+		if deadlineSet && lastRTT != 0 {
+			t := time.Now().Add(max(exchangeTimeoutMin, exchangeTimeoutRTTs*lastRTT))
+			if t.Before(deadline) {
+				readDeadline = t
+			}
+			err = conn.SetReadDeadline(readDeadline)
+			if err != nil {
+				return time.Time{}, 0, err
+			}
+		}
+
 		const maxNumRetries = 1
 		numRetries := 0
 		for {
@@ -228,19 +244,30 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 			oob = oob[:cap(oob)]
 			n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(buf, oob)
 			if err != nil {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					c.Log.LogAttrs(ctx, slog.LevelInfo, "exchange timed out",
+						slog.String("to", reference))
+					// A late response must not be paired with the next request's
+					// timestamps: continue in basic mode.
+					c.prev.timestamps.set = false
+					if time.Now().Before(burstEnd) {
+						continue exchanges
+					}
+					if c.Filter != nil {
+						off, ferr := c.Filter.Flush(c.tsclk.Epoch())
+						if ferr == nil {
+							return lastRxTime, off, nil
+						}
+						if !errors.Is(ferr, ErrFilterPending) {
+							return time.Time{}, 0, ferr
+						}
+					}
+					return time.Time{}, 0, err
+				}
 				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Any("error", err))
 					numRetries++
 					continue
-				}
-				if c.Filter != nil && errors.Is(err, os.ErrDeadlineExceeded) {
-					off, ferr := c.Filter.Flush(c.tsclk.Epoch())
-					if ferr == nil {
-						return lastRxTime, off, nil
-					}
-					if !errors.Is(ferr, ErrFilterPending) {
-						return time.Time{}, 0, ferr
-					}
 				}
 				return time.Time{}, 0, err
 			}
@@ -400,6 +427,7 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 				c.prev.timestamps.set = tsOK
 				c.prev.interleaved = interleavedResp
 			}
+			lastRTT = rtd
 			lastRxTime = cRxTime
 
 			if c.Filter != nil {
