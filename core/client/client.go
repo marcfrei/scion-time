@@ -62,7 +62,7 @@ func MeasureClockOffsetIP(ctx context.Context, log *slog.Logger,
 			slog.Any("to", remoteAddr),
 			slog.Any("error", e),
 		)
-		if errors.Is(e, errFilterRejected) || ctx.Err() != nil ||
+		if errors.Is(e, ErrFilterRejected) || ctx.Err() != nil ||
 			deadlineSet && !time.Now().Before(deadline) {
 			break
 		}
@@ -183,7 +183,7 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 					slog.String("via", via),
 					slog.Any("error", e),
 				)
-				if errors.Is(e, errFilterRejected) || ctx.Err() != nil ||
+				if errors.Is(e, ErrFilterRejected) || ctx.Err() != nil ||
 					deadlineSet && !time.Now().Before(deadline) {
 					break
 				}

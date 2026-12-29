@@ -5,8 +5,6 @@ import (
 	"log/slog"
 	"slices"
 	"time"
-
-	"example.com/scion-time/net/ntp"
 )
 
 // A lucky packet is rejected if its round trip delay deviates by more than
@@ -18,9 +16,14 @@ import (
 // the percentile is not shifted by a single sample with such an error.
 const luckyPacketWindow = 1 * time.Hour
 
+// The offset of an earlier lucky packet is only used up to this age, so that
+// after an outage a path does not report an offset from before the outage.
+const luckyPacketMaxAge = 1 * time.Minute
+
 type pick struct {
 	t        time.Time
 	off, rtd time.Duration
+	ok       bool
 }
 
 type Filter struct {
@@ -59,25 +62,38 @@ func NewFilter(log *slog.Logger, size, numPicks int, maxRTDExcess time.Duration)
 	}
 }
 
-func (f *Filter) Do(epoch uint64, cTx, sRx, sTx, cRx time.Time) (
+// StartBurst discards the samples of an unfinished burst and keeps the
+// history. It is to be called at the start of every measurement.
+func (f *Filter) StartBurst() {
+	f.n = 0
+}
+
+// Add adds a sample to the current burst. It returns ErrFilterPending until
+// the burst is complete and then the result of Flush. The history is discarded
+// if epoch differs from the one of the preceding call.
+func (f *Filter) Add(epoch uint64, off, rtd time.Duration) (
 	offset time.Duration, err error) {
 	if f.epoch != epoch {
 		f.epoch = epoch
 		f.Reset()
 	}
 
-	rtd := ntp.RoundTripDelay(cTx, sRx, sTx, cRx)
 	if f.n == 0 || rtd < f.lucky.rtd {
-		f.lucky = pick{off: ntp.ClockOffset(cTx, sRx, sTx, cRx), rtd: rtd}
+		f.lucky = pick{off: off, rtd: rtd}
 	}
 	f.n++
 	if f.n < f.size {
-		return 0, errFilterPending
+		return 0, ErrFilterPending
 	}
 
 	return f.pickLucky()
 }
 
+// Flush ends the current burst, also if it is incomplete. It returns the offset
+// of the packet with the lowest round trip delay among the lucky packets of the
+// last numPicks bursts of the last minute that were accepted and are still in
+// range of the current floor, ErrFilterRejected if the lucky packet of this
+// burst is rejected, or ErrFilterPending if the burst is empty.
 func (f *Filter) Flush(epoch uint64) (offset time.Duration, err error) {
 	if f.epoch != epoch {
 		f.epoch = epoch
@@ -85,7 +101,7 @@ func (f *Filter) Flush(epoch uint64) (offset time.Duration, err error) {
 	}
 
 	if f.n == 0 {
-		return 0, errFilterPending
+		return 0, ErrFilterPending
 	}
 
 	return f.pickLucky()
@@ -116,17 +132,23 @@ func (f *Filter) pickLucky() (time.Duration, error) {
 			slog.Duration("round trip delay floor", floor),
 		)
 	}
-	ok := func(p pick) bool { return (p.rtd - floor).Abs() <= f.maxRTDExcess }
+	inRange := func(p pick) bool { return (p.rtd - floor).Abs() <= f.maxRTDExcess }
+	ok := inRange(x)
+	f.picks[len(f.picks)-1].ok = ok
 	if f.OnPick != nil {
-		f.OnPick(x.off, x.rtd, floor, ok(x))
+		f.OnPick(x.off, x.rtd, floor, ok)
 	}
-	if !ok(x) {
-		return 0, errFilterRejected
+	if !ok {
+		return 0, ErrFilterRejected
 	}
 
 	n := 0
+	now := x.t
 	for _, p := range slices.Backward(f.picks) {
-		if !ok(p) {
+		if now.Sub(p.t) > luckyPacketMaxAge {
+			break
+		}
+		if !p.ok || !inRange(p) {
 			continue
 		}
 		if p.rtd < x.rtd {
@@ -140,6 +162,10 @@ func (f *Filter) pickLucky() (time.Duration, error) {
 	return x.off, nil
 }
 
+// Reset discards the samples of an unfinished burst and the history, i.e., the
+// lucky packets of earlier bursts and with them the round trip delay floor. It
+// is to be called if earlier samples no longer apply, e.g., after a change of
+// the server or the path. Unlike StartBurst, it makes the filter start over.
 func (f *Filter) Reset() {
 	f.n = 0
 	f.picks = f.picks[:0]

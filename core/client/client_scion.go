@@ -240,6 +240,10 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 		c.prev.interleaved = false
 	}
 
+	if c.Filter != nil {
+		c.Filter.StartBurst()
+	}
+
 	var txid uint32
 	var lastRTT time.Duration
 	var lastRxTime time.Time
@@ -438,7 +442,7 @@ exchanges:
 						if ferr == nil {
 							return lastRxTime, off, nil
 						}
-						if !errors.Is(ferr, errFilterPending) {
+						if !errors.Is(ferr, ErrFilterPending) {
 							return time.Time{}, 0, ferr
 						}
 					}
@@ -683,7 +687,7 @@ exchanges:
 					if ferr == nil {
 						return lastRxTime, off, nil
 					}
-					if !errors.Is(ferr, errFilterPending) {
+					if !errors.Is(ferr, ErrFilterPending) {
 						return time.Time{}, 0, ferr
 					}
 				}
@@ -743,11 +747,11 @@ exchanges:
 			lastRxTime = cRxTime
 
 			if c.Filter != nil {
-				off, err = c.Filter.Do(epoch, t0, t1, t2, t3)
-				if errors.Is(err, errFilterPending) && !sampleEnd.IsZero() && !time.Now().Before(sampleEnd) {
+				off, err = c.Filter.Add(epoch, off, rtd)
+				if errors.Is(err, ErrFilterPending) && !sampleEnd.IsZero() && !time.Now().Before(sampleEnd) {
 					off, err = c.Filter.Flush(c.tsclk.Epoch())
 				}
-				if errors.Is(err, errFilterPending) {
+				if errors.Is(err, ErrFilterPending) {
 					break
 				}
 				if err != nil {
