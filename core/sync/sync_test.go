@@ -20,11 +20,11 @@ const failed = time.Duration(-1)
 
 type testRefClock func() time.Duration
 
-func (c testRefClock) MeasureClockOffset(context.Context) (time.Time, time.Duration, error) {
+func (c testRefClock) MeasureClockOffset(context.Context) (time.Duration, error) {
 	if off := c(); off != failed {
-		return time.Time{}, off, nil
+		return off, nil
 	}
-	return time.Time{}, 0, errors.New("timeout")
+	return 0, errors.New("timeout")
 }
 
 func TestStepOnlyAtStart(t *testing.T) {

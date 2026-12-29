@@ -254,7 +254,7 @@ func newNTPReferenceClockIP(
 }
 
 func (c *ntpReferenceClockIP) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	return client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr, c.offset)
 }
 
@@ -310,7 +310,7 @@ func newNTPReferenceClockSCION(
 }
 
 func (c *ntpReferenceClockSCION) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	var ps []snet.Path
 	if c.remoteAddr.IA == c.localAddr.IA {
 		ps = []snet.Path{path.Path{
@@ -863,12 +863,12 @@ func runToolIP(localAddr, remoteAddr *snet.UDPAddr, dscp uint8,
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		ts, off, err := client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr, 0 /* offset */)
+		off, err := client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr, 0 /* offset */)
 		if err != nil {
 			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
 				slog.Any("remote", raddr), slog.Any("error", err))
 		} else {
-			fmt.Printf("%s,%+.9f,%t\n", ts.UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
+			fmt.Printf("%s,%+.9f,%t\n", time.Now().UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
 		}
 		cancel()
 		if !periodic {
@@ -925,13 +925,13 @@ func runToolSCION(daemonAddr, apiAddr, topoFile, certsDir, dispatcherMode string
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		ts, off, err := client.MeasureClockOffsetSCION(ctx, log,
+		off, err := client.MeasureClockOffsetSCION(ctx, log,
 			[]*client.SCIONClient{c}, laddr, raddr, publicIP, ps, 0 /* offset */)
 		if err != nil {
 			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
 				slog.Any("remote", raddr), slog.Any("error", err))
 		} else {
-			fmt.Printf("%s,%+.9f,%t\n", ts.UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
+			fmt.Printf("%s,%+.9f,%t\n", time.Now().UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
 		}
 		cancel()
 		if !periodic {

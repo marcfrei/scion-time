@@ -75,7 +75,7 @@ func StartPHCSync(log *slog.Logger, config string) {
 	go func() {
 		for {
 			ctx := context.Background()
-			_, offset, err := refClk.MeasureClockOffset(ctx)
+			offset, err := refClk.MeasureClockOffset(ctx)
 			if err != nil {
 				log.LogAttrs(ctx, slog.LevelError, "PHC sync measurement failed",
 					slog.String("dev", dev), slog.Any("error", err))

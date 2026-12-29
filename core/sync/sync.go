@@ -13,7 +13,6 @@ import (
 	"example.com/scion-time/base/timemath"
 
 	"example.com/scion-time/core/client"
-	"example.com/scion-time/core/measurements"
 )
 
 type Config struct {
@@ -31,18 +30,17 @@ type Config struct {
 type localReferenceClock struct{}
 
 func (c *localReferenceClock) MeasureClockOffset(context.Context) (
-	time.Time, time.Duration, error) {
-	return time.Time{}, 0, nil
+	time.Duration, error) {
+	return 0, nil
 }
 
 func measureOffsetToRefClks(refClkClient client.ReferenceClockClient,
-	refClks []client.ReferenceClock, refClkOffsets []measurements.Measurement,
-	timeout time.Duration) (time.Time, time.Duration) {
+	refClks []client.ReferenceClock, refClkOffsets []time.Duration,
+	timeout time.Duration) time.Duration {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	refClkClient.MeasureClockOffsets(ctx, refClks, refClkOffsets)
-	m := measurements.FaultTolerantMidpoint(refClkOffsets)
-	return m.Timestamp, m.Offset
+	return timemath.FaultTolerantMidpoint(refClkOffsets)
 }
 
 func Run(log *slog.Logger, cfg Config, adj *PIController,
@@ -80,13 +78,13 @@ func Run(log *slog.Logger, cfg Config, adj *PIController,
 		return
 	}
 	var refClkClient client.ReferenceClockClient
-	refClkOffsets := make([]measurements.Measurement, len(refClks))
+	refClkOffsets := make([]time.Duration, len(refClks))
 	refClkOffCh := make(chan time.Duration)
 	if len(peerClks) != 0 {
 		peerClks = append(peerClks, &localReferenceClock{})
 	}
 	var peerClkClient client.ReferenceClockClient
-	peerClkOffsets := make([]measurements.Measurement, len(peerClks))
+	peerClkOffsets := make([]time.Duration, len(peerClks))
 	peerClkOffCh := make(chan time.Duration)
 	corrGauge := promauto.NewGauge(prometheus.GaugeOpts{
 		Name: metrics.SyncCorrN,
@@ -98,7 +96,7 @@ func Run(log *slog.Logger, cfg Config, adj *PIController,
 		go func() {
 			var refClkOff time.Duration
 			if len(refClks) != 0 {
-				_, refClkOff = measureOffsetToRefClks(
+				refClkOff = measureOffsetToRefClks(
 					refClkClient, refClks, refClkOffsets, cfg.SyncTimeout)
 			}
 			refClkOffCh <- refClkOff
@@ -106,7 +104,7 @@ func Run(log *slog.Logger, cfg Config, adj *PIController,
 		go func() {
 			var peerClkOff time.Duration
 			if len(peerClks) != 0 {
-				_, peerClkOff = measureOffsetToRefClks(
+				peerClkOff = measureOffsetToRefClks(
 					peerClkClient, peerClks, peerClkOffsets, cfg.SyncTimeout)
 			}
 			peerClkOffCh <- peerClkOff

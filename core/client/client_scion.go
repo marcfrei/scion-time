@@ -125,7 +125,7 @@ func incFailures(c *SCIONClient) {
 
 func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionClientMetrics,
 	localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, path snet.Path, offset time.Duration) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	if c.Auth.Enabled && c.Auth.opt == nil {
 		c.Auth.opt = &slayers.EndToEndOption{}
 		c.Auth.opt.OptData = make([]byte, scion.PacketAuthOptDataLen)
@@ -135,7 +135,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 
 	conn, err := udp.OpenUDPMuxConn(ctx, localAddr.Host)
 	if err != nil {
-		return time.Time{}, 0, err
+		return 0, err
 	}
 	defer func() { _ = conn.Close() }()
 	deadline, deadlineSet := ctx.Deadline()
@@ -143,7 +143,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 	if deadlineSet {
 		err = conn.SetDeadline(deadline)
 		if err != nil {
-			return time.Time{}, 0, err
+			return 0, err
 		}
 		// Stop collecting lucky packet samples after 80% of the time to the
 		// deadline, leaving room for the last exchange to complete.
@@ -153,7 +153,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 	if c.tsclk == nil {
 		c.tsclk, err = udp.NewTimestampingClock(iface, index)
 		if err != nil {
-			return time.Time{}, 0, err
+			return 0, err
 		}
 	}
 	err = udp.EnableTimestamping(conn, iface, index)
@@ -183,7 +183,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 		ntskeData, err = c.Auth.NTSKEFetcher.FetchData(ctx)
 		if err != nil {
 			c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to fetch key exchange data", slog.Any("error", err))
-			return time.Time{}, 0, err
+			return 0, err
 		}
 		remoteAddr.Host.IP = net.ParseIP(ntskeData.Server)
 		remoteAddr.Host.Port = int(ntskeData.Port)
@@ -241,7 +241,6 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 
 	var txid uint32
 	var lastRTT time.Duration
-	var lastRxTime time.Time
 	buf := make([]byte, scion.MTU)
 	oob := make([]byte, udp.TimestampLen())
 exchanges:
@@ -375,11 +374,11 @@ exchanges:
 		n, err := conn.WriteToUDPAddrPort(buffer.Bytes(), nextHop)
 		if err != nil {
 			incFailures(c)
-			return time.Time{}, 0, err
+			return 0, err
 		}
 		if n != len(buffer.Bytes()) {
 			incFailures(c)
-			return time.Time{}, 0, errWrite
+			return 0, errWrite
 		}
 		xtxid := txid
 		txid++
@@ -411,7 +410,7 @@ exchanges:
 			err = conn.SetReadDeadline(readDeadline)
 			if err != nil {
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 		}
 
@@ -435,13 +434,13 @@ exchanges:
 					if c.Filter != nil {
 						off, ferr := c.Filter.Flush(c.tsclk.Epoch())
 						if ferr == nil {
-							return lastRxTime, off, nil
+							return off, nil
 						}
 						if !errors.Is(ferr, ErrFilterPending) {
-							return time.Time{}, 0, ferr
+							return 0, ferr
 						}
 					}
-					return time.Time{}, 0, err
+					return 0, err
 				}
 				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Any("error", err))
@@ -449,7 +448,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			if flags != 0 {
 				err = errUnexpectedPacketFlags
@@ -459,7 +458,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			oob = oob[:oobn]
 			cRxTime, rxtsErr := udp.TimestampFromOOBData(oob)
@@ -487,7 +486,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			validType := len(decoded) >= 2 && (decoded[len(decoded)-1] == slayers.LayerTypeSCIONUDP ||
 				decoded[len(decoded)-1] == slayers.LayerTypeSCMP)
@@ -499,7 +498,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			if decoded[len(decoded)-1] == slayers.LayerTypeSCMP {
 				err = errUnexpectedPacket
@@ -512,7 +511,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			if len(buf) < int(udpLayer.Length) {
 				err = errUnexpectedPacket
@@ -522,7 +521,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			validSrc := scionLayer.SrcIA == remoteAddr.IA &&
 				ip.CompareIPs(scionLayer.RawSrcAddr, remoteAddr.Host.IP) == 0
@@ -541,7 +540,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			authenticated := false
@@ -586,7 +585,7 @@ exchanges:
 									continue
 								}
 								incFailures(c)
-								return time.Time{}, 0, err
+								return 0, err
 							}
 							mtrcs.pktsAuthenticated.Inc()
 						}
@@ -607,7 +606,7 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			ntsAuthenticated := false
@@ -621,7 +620,7 @@ exchanges:
 						continue
 					}
 					incFailures(c)
-					return time.Time{}, 0, err
+					return 0, err
 				}
 
 				err = nts.ProcessResponse(udpLayer.Payload, ntskeData.S2cKey, &c.Auth.NTSKEFetcher, &ntsresp, requestID)
@@ -632,7 +631,7 @@ exchanges:
 						continue
 					}
 					incFailures(c)
-					return time.Time{}, 0, err
+					return 0, err
 				}
 				ntsAuthenticated = true
 			}
@@ -648,13 +647,13 @@ exchanges:
 					continue
 				}
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			err = ntp.ValidateResponseMetadata(&ntpresp)
 			if err != nil {
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			dscp := scionLayer.TrafficClass >> 2
@@ -680,13 +679,13 @@ exchanges:
 				if c.Filter != nil {
 					off, ferr := c.Filter.Flush(c.tsclk.Epoch())
 					if ferr == nil {
-						return lastRxTime, off, nil
+						return off, nil
 					}
 					if !errors.Is(ferr, ErrFilterPending) {
-						return time.Time{}, 0, ferr
+						return 0, ferr
 					}
 				}
-				return time.Time{}, 0, errUnusableTimestamps
+				return 0, errUnusableTimestamps
 			}
 
 			sRxTime := ntp.TimeFromTime64(ntpresp.ReceiveTime, cTxTime0)
@@ -710,7 +709,7 @@ exchanges:
 			err = ntp.ValidateResponseTimestamps(t0, t1, t2, t3)
 			if err != nil {
 				incFailures(c)
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			off := ntp.ClockOffset(t0, t1, t2, t3)
@@ -739,7 +738,6 @@ exchanges:
 			}
 			c.prev.failures = 0
 			lastRTT = rtd
-			lastRxTime = cRxTime
 
 			if c.Filter != nil {
 				off, err = c.Filter.Add(epoch, off, rtd)
@@ -750,11 +748,11 @@ exchanges:
 					break
 				}
 				if err != nil {
-					return time.Time{}, 0, err
+					return 0, err
 				}
 			}
 
-			return cRxTime, off, nil
+			return off, nil
 		}
 	}
 }
