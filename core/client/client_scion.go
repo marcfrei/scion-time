@@ -144,7 +144,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 	}
 	defer func() { _ = conn.Close() }()
 	deadline, deadlineSet := ctx.Deadline()
-	var sampleEnd time.Time
+	var burstEnd time.Time
 	if deadlineSet {
 		err = conn.SetDeadline(deadline)
 		if err != nil {
@@ -152,7 +152,7 @@ func (c *SCIONClient) measureClockOffsetSCION(ctx context.Context, mtrcs *scionC
 		}
 		// Stop collecting lucky packet samples after 80% of the time to the
 		// deadline, leaving room for the last exchange to complete.
-		sampleEnd = time.Now().Add(time.Until(deadline) * 4 / 5)
+		burstEnd = time.Now().Add(time.Until(deadline) * 4 / 5)
 	}
 	iface, index := udp.SplitZone(localAddr.Host.Zone)
 	if c.tsclk == nil {
@@ -434,7 +434,7 @@ exchanges:
 					// A late response must not be paired with the next request's
 					// timestamps: continue in basic mode.
 					c.prev.timestamps.set = false
-					if time.Now().Before(sampleEnd) {
+					if time.Now().Before(burstEnd) {
 						continue exchanges
 					}
 					if c.Filter != nil {
@@ -748,7 +748,7 @@ exchanges:
 
 			if c.Filter != nil {
 				off, err = c.Filter.Add(epoch, off, rtd)
-				if errors.Is(err, ErrFilterPending) && !sampleEnd.IsZero() && !time.Now().Before(sampleEnd) {
+				if errors.Is(err, ErrFilterPending) && !burstEnd.IsZero() && !time.Now().Before(burstEnd) {
 					off, err = c.Filter.Flush(c.tsclk.Epoch())
 				}
 				if errors.Is(err, ErrFilterPending) {
