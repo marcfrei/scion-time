@@ -8,7 +8,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -21,8 +20,6 @@ import (
 	"strings"
 	gosync "sync"
 	"time"
-
-	"github.com/pelletier/go-toml/v2"
 
 	"github.com/scionproto/scion/pkg/snet"
 
@@ -51,7 +48,7 @@ const (
 	quickScanMarker      = "# preselectpaths:"
 )
 
-// Stages 1 and 2 select up to 21 finalists by their mean error. The last stage
+// Stages 1 and 2 select the finalists by their mean error. The last stage
 // measures each batch of finalists continuously for 9 minutes, long enough to
 // see errors that vary over minutes (Thun's uplink 2 oscillated with a period
 // of 9.5 minutes, 2026-11-17), and decides the pool on its own data, without
@@ -67,10 +64,8 @@ var quickScanStages = []struct {
 
 type pathScanOptions struct {
 	out      string
-	update   bool
 	tol      time.Duration
 	tolRel   float64
-	maxErr   time.Duration
 	minPool  int
 	remain   int
 	survey   bool
@@ -174,7 +169,7 @@ func (sp *scanPath) loss() float64 {
 	if sp.rounds == 0 {
 		return 1
 	}
-	return 1 - float64(min(sp.hits+sp.rejected, sp.rounds))/float64(sp.rounds)
+	return float64(sp.rounds-min(sp.hits+sp.rejected, sp.rounds)) / float64(sp.rounds)
 }
 
 type scanPick struct {
@@ -202,8 +197,7 @@ type pathScan struct {
 	k        int
 	survey   bool
 
-	configFile string
-	scanFile   string
+	scanFile string
 
 	mu          gosync.Mutex
 	w           *bufio.Writer
@@ -266,8 +260,6 @@ func runPreselectPaths(configFile string, opts pathScanOptions) {
 		k:        len(clk.ntpcs),
 		survey:   opts.survey,
 		paths:    map[string]*scanPath{},
-
-		configFile: configFile,
 	}
 
 	name := "quick path scan"
@@ -323,7 +315,7 @@ func runPreselectPaths(configFile string, opts pathScanOptions) {
 		err = ferr
 	}
 	if err != nil {
-		logbase.Fatal(log, name+" failed, configuration unchanged", slog.Any("error", err))
+		logbase.Fatal(log, name+" failed", slog.Any("error", err))
 	}
 	log.LogAttrs(ctx, slog.LevelInfo, name+" done")
 }
@@ -408,10 +400,8 @@ func (q *pathScan) runQuick(opts pathScanOptions) error {
 				return err
 			}
 		}
-		time.Sleep(2 * time.Second)
-		q.process()
-		if q.err != nil {
-			return q.err
+		if err := q.drain(); err != nil {
+			return err
 		}
 		q.eliminate(si, st.cap, opts)
 		q.log.LogAttrs(context.Background(), slog.LevelInfo, "quick path scan stage done",
@@ -419,6 +409,25 @@ func (q *pathScan) runQuick(opts pathScanOptions) error {
 			slog.Int("remaining", len(q.inRace())), slog.Duration("duration", time.Since(start)))
 	}
 	return q.finish(opts)
+}
+
+// drain evaluates the rounds that are still pending, so that a stage is decided
+// on all of its rounds and none of them enters the statistics of the next
+// stage. It ends with the error of process if the CTS samples stop.
+func (q *pathScan) drain() error {
+	for {
+		q.process()
+		if q.err != nil {
+			return q.err
+		}
+		q.mu.Lock()
+		n := len(q.pending)
+		q.mu.Unlock()
+		if n == 0 {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // runSurvey measures all paths in cycles until the duration has passed. Each
@@ -543,7 +552,9 @@ func (q *pathScan) measure(b []*scanPath, d time.Duration) error {
 	return nil
 }
 
-// process evaluates the picks that have CTS samples on both sides.
+// process evaluates the rounds whose picks all have CTS samples on both sides.
+// The survey and the self-test take every pick at once: they do not compare
+// single picks with CTS samples.
 func (q *pathScan) process() {
 	q.mu.Lock()
 	if len(q.cts) < 2 {
@@ -552,9 +563,15 @@ func (q *pathScan) process() {
 	}
 	cts := slices.Clone(q.cts)
 	last := cts[len(cts)-1].t
+	wait := map[int]bool{}
+	for _, pk := range q.pending {
+		if !pk.t.Before(last) && !q.survey && !q.testing {
+			wait[pk.round] = true
+		}
+	}
 	var ready, rest []scanPick
 	for _, pk := range q.pending {
-		if pk.t.Before(last) || q.survey {
+		if !wait[pk.round] {
 			ready = append(ready, pk)
 		} else {
 			rest = append(rest, pk)
@@ -719,8 +736,6 @@ func (q *pathScan) selfTest(b []*scanPath) error {
 		if err = q.measure(b, scanTestDwell); err != nil {
 			return
 		}
-		time.Sleep(2 * time.Second)
-		q.process()
 		end := time.Now()
 		q.mu.Lock()
 		offs = map[string][]float64{}
@@ -842,19 +857,14 @@ func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 	if len(in) == 0 {
 		return
 	}
-	var bound float64
-	if opts.maxErr > 0 {
-		bound = float64(opts.maxErr)
-	} else {
-		slices.SortFunc(in, func(a, b *scanPath) int { return cmp.Compare(absMean(a), absMean(b)) })
-		n, _, _ := cutoff(in, q.k, opts, absMean)
-		var u []float64
-		for _, sp := range in {
-			u = append(u, absMean(sp)+quickScanZ*sp.se())
-		}
-		slices.Sort(u)
-		bound = u[min(max(quickScanRefRank, n), len(u))-1]
+	slices.SortFunc(in, func(a, b *scanPath) int { return cmp.Compare(absMean(a), absMean(b)) })
+	n, _, _ := cutoff(in, q.k, opts, absMean)
+	var u []float64
+	for _, sp := range in {
+		u = append(u, absMean(sp)+quickScanZ*sp.se())
 	}
+	slices.Sort(u)
+	bound := u[min(max(quickScanRefRank, n), len(u))-1]
 	for _, sp := range in {
 		if absMean(sp)-quickScanZ*sp.se() > bound {
 			sp.out = "worse"
@@ -867,6 +877,7 @@ func (q *pathScan) eliminate(si, limit int, opts pathScanOptions) {
 	slices.SortFunc(in, func(a, b *scanPath) int {
 		return cmp.Compare(absMean(a), absMean(b))
 	})
+	limit = max(limit, opts.minPool)
 	if len(in) <= limit {
 		return
 	}
@@ -1007,34 +1018,19 @@ func hops(ifaces []snet.PathInterface) string {
 }
 
 // selectPool decides the pool from the paths measured in the last stage, by
-// their scores: the cutoff, or the fixed bound -max-error, then a ceiling per
-// path, then the resilience rule, which may only add paths below the ceiling:
-// accuracy and stability come before resilience.
+// their scores: the cutoff, then a ceiling per path, then the resilience rule,
+// which may only add paths below the ceiling: accuracy and stability come
+// before resilience.
 func selectPool(in []*scanPath, k int, opts pathScanOptions) (pool, added []*scanPath, weak []snet.PathInterface) {
 	score := func(sp *scanPath) float64 { return sp.score() }
 	in = slices.Clone(in)
 	slices.SortFunc(in, func(a, b *scanPath) int { return cmp.Compare(a.score(), b.score()) })
-	var n int
-	var ceiling float64
-	if opts.maxErr > 0 {
-		ceiling = float64(opts.maxErr)
-		n = slices.IndexFunc(in, func(sp *scanPath) bool { return sp.score() > ceiling })
-		if n < 0 {
-			n = len(in)
-		}
-		n = min(max(n, opts.minPool), len(in))
-	} else {
-		var best, tol float64
-		n, best, tol = cutoff(in, k, opts, score)
-		// The expected error of the pool dilutes a single bad path among the
-		// k picked ones; each path must itself be similarly good.
-		ceiling = best + 2*tol
-		if best == 0 {
-			ceiling = math.Inf(1) // too few paths for a cutoff
-		}
-		for n > opts.minPool && in[n-1].score() > ceiling {
-			n--
-		}
+	n, best, tol := cutoff(in, k, opts, score)
+	// The expected error of the pool dilutes a single bad path among the
+	// k picked ones; each path must itself be similarly good.
+	ceiling := best + 2*tol
+	for n > opts.minPool && in[n-1].score() > ceiling {
+		n--
 	}
 	pool = slices.Clone(in[:n])
 	var cands []*scanPath
@@ -1048,7 +1044,7 @@ func selectPool(in []*scanPath, k int, opts pathScanOptions) (pool, added []*sca
 }
 
 func (q *pathScan) finish(opts pathScanOptions) error {
-	if q.stageRounds > 0 && 1-float64(q.hitRounds)/float64(q.stageRounds) > quickScanMaxLoss {
+	if q.stageRounds > 0 && float64(q.stageRounds-q.hitRounds)/float64(q.stageRounds) > quickScanMaxLoss {
 		return fmt.Errorf("%d of %d rounds without any measurement", q.stageRounds-q.hitRounds, q.stageRounds)
 	}
 	in := q.inRace()
@@ -1061,12 +1057,8 @@ func (q *pathScan) finish(opts pathScanOptions) error {
 	spof := shared(pool)
 
 	q.report(in, pool, added, weak, spof, ee)
-	block := scionPathsBlock(pool, spof, ee, q.scanFile)
 	fmt.Println()
-	fmt.Print(block)
-	if opts.update {
-		return q.updateConfig(block, pool)
-	}
+	fmt.Print(scionPathsBlock(pool, spof, ee, q.scanFile))
 	return nil
 }
 
@@ -1124,75 +1116,4 @@ func scionPathsBlock(pool []*scanPath, spof []snet.PathInterface, ee float64, sc
 	}
 	b.WriteString("]\n")
 	return b.String()
-}
-
-// replaceScionPaths replaces the scion_paths block of a config, together with
-// the marker comments before it, or appends the block if there is none.
-func replaceScionPaths(content, block string) string {
-	lines := strings.SplitAfter(content, "\n")
-	start := -1
-	for i, l := range lines {
-		k, _, ok := strings.Cut(strings.TrimSpace(l), "=")
-		if ok && strings.TrimSpace(k) == "scion_paths" {
-			start = i
-			break
-		}
-	}
-	if start < 0 {
-		if content != "" && !strings.HasSuffix(content, "\n") {
-			content += "\n"
-		}
-		return content + "\n" + block
-	}
-	end := start
-	for end < len(lines) {
-		v, _, _ := strings.Cut(lines[end], "#")
-		if strings.Contains(v, "]") {
-			break
-		}
-		end++
-	}
-	for start > 0 && strings.HasPrefix(strings.TrimSpace(lines[start-1]), quickScanMarker) {
-		start--
-	}
-	return strings.Join(lines[:start], "") + block + strings.Join(lines[min(end+1, len(lines)):], "")
-}
-
-func (q *pathScan) updateConfig(block string, pool []*scanPath) error {
-	file := q.configFile
-	st, err := os.Stat(file)
-	if err != nil {
-		return err
-	}
-	old, err := os.ReadFile(file) // #nosec G304
-	if err != nil {
-		return err
-	}
-	updated := replaceScionPaths(string(old), block)
-	var cfg svcConfig
-	err = toml.NewDecoder(bytes.NewReader([]byte(updated))).DisallowUnknownFields().Decode(&cfg)
-	if err != nil {
-		return fmt.Errorf("updated configuration does not load: %w", err)
-	}
-	var fps []string
-	for _, sp := range pool {
-		fps = append(fps, sp.fp)
-	}
-	if !slices.Equal(cfg.SCIONPaths, fps) {
-		return errors.New("updated configuration does not contain the pool")
-	}
-	// #nosec G703 -- the config file is given on the command line
-	if err := os.WriteFile(file+".prev", old, st.Mode().Perm()); err != nil {
-		return err
-	}
-	// #nosec G703 -- the config file is given on the command line
-	if err := os.WriteFile(file+".tmp", []byte(updated), st.Mode().Perm()); err != nil {
-		return err
-	}
-	if err := os.Rename(file+".tmp", file); err != nil {
-		return err
-	}
-	q.log.LogAttrs(context.Background(), slog.LevelInfo, "configuration updated",
-		slog.String("file", file), slog.Int("paths", len(pool)))
-	return nil
 }

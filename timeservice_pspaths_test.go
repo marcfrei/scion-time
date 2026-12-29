@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/scionproto/scion/pkg/addr"
 	"github.com/scionproto/scion/pkg/segment/iface"
 	"github.com/scionproto/scion/pkg/snet"
@@ -68,34 +66,6 @@ func TestBatches(t *testing.T) {
 	}
 	if bs := batches(ps[:3], 7); len(bs) != 1 || len(bs[0]) != 3 {
 		t.Fatalf("batches of 3 paths = %v", bs)
-	}
-}
-
-func TestReplaceScionPaths(t *testing.T) {
-	pool := []*scanPath{testScanPath(0, 2, 1, 1000), testScanPath(1, 3, 2, -2000)}
-	block := scionPathsBlock(pool, nil, 1500, "scan.csv")
-	want := []string{pool[0].fp, pool[1].fp}
-
-	base := "local_address = \"1-ff00:0:1,[127.0.0.1]:10123\"\n# keep me\nfilter_size = 64\n"
-	old := base + "# preselectpaths: written earlier\nscion_paths = [\n  \"aa\", # e +1.00 us, x\n  \"bb\",\n]\nsync_clock = \"/dev/ptp0\"\n"
-	oneLine := base + "scion_paths = [\"aa\", \"bb\"] # hand-written\nsync_clock = \"/dev/ptp0\"\n"
-	for name, content := range map[string]string{"append": base, "replace": old, "one line": oneLine, "no newline": strings.TrimSuffix(base, "\n")} {
-		updated := replaceScionPaths(content, block)
-		var cfg svcConfig
-		err := toml.NewDecoder(bytes.NewReader([]byte(updated))).DisallowUnknownFields().Decode(&cfg)
-		if err != nil {
-			t.Fatalf("%s: updated config does not load: %v\n%s", name, err, updated)
-		}
-		if !slices.Equal(cfg.SCIONPaths, want) {
-			t.Fatalf("%s: scion_paths = %v, want %v", name, cfg.SCIONPaths, want)
-		}
-		if !strings.Contains(updated, "# keep me\n") || strings.Count(updated, "scion_paths") != 1 ||
-			strings.Contains(updated, "written earlier") {
-			t.Fatalf("%s: unexpected content:\n%s", name, updated)
-		}
-		if strings.Contains(content, "sync_clock") && cfg.SyncClock != "/dev/ptp0" {
-			t.Fatalf("%s: lost sync_clock:\n%s", name, updated)
-		}
 	}
 }
 
@@ -365,5 +335,92 @@ func TestSurveyProcess(t *testing.T) {
 			t.Errorf("quick scan: %d picks written, %d pending, error %v; want 1, 4 and an error",
 				m, len(q.pending), q.err)
 		}
+	}
+}
+
+func TestScanPathLoss(t *testing.T) {
+	sp := &scanPath{rounds: 100, hits: 90, rejected: 5}
+	if sp.loss() > quickScanMaxLoss {
+		t.Fatalf("loss of 5 of 100 rounds = %v, above the limit", sp.loss())
+	}
+	sp.hits = 89
+	if sp.loss() <= quickScanMaxLoss {
+		t.Fatalf("loss of 6 of 100 rounds = %v, within the limit", sp.loss())
+	}
+}
+
+// TestProcessWholeRounds checks that a round is evaluated as a whole if a CTS
+// sample arrives between its picks.
+func TestProcessWholeRounds(t *testing.T) {
+	q := &pathScan{log: slog.Default(), k: 7, w: bufio.NewWriter(io.Discard), paths: map[string]*scanPath{}}
+	t0 := time.Now().Add(-2500 * time.Millisecond)
+	q.cts = []ctsSample{{t: t0}, {t: t0.Add(time.Second)}}
+	for i := range 7 {
+		sp := testScanPath(0, 2+i, 1, 0)
+		sp.n, sp.sum, sp.sum2, sp.dwell, sp.id = 10, 0, 0, 1, i
+		q.paths[sp.fp] = sp
+		d := 900 * time.Millisecond
+		if i >= 3 {
+			d = 1100 * time.Millisecond
+		}
+		q.pending = append(q.pending, scanPick{t: t0.Add(d), fp: sp.fp,
+			round: 1, dwell: 1, off: 50 * time.Microsecond, ok: true})
+	}
+	q.process()
+	q.cts = append(q.cts, ctsSample{t: t0.Add(2 * time.Second)})
+	q.process()
+	if q.err != nil {
+		t.Fatal(q.err)
+	}
+	if q.processed != 1 || q.discarded != 1 {
+		t.Errorf("%d rounds processed, %d discarded; want 1 and 1", q.processed, q.discarded)
+	}
+	for _, sp := range q.paths {
+		if sp.n != 10 {
+			t.Errorf("path %d: %d samples, want 10", sp.id, sp.n)
+		}
+	}
+}
+
+// TestDrain checks that the end of a stage waits for the CTS sample that
+// completes the last round.
+func TestDrain(t *testing.T) {
+	q := &pathScan{log: slog.Default(), k: 7, w: bufio.NewWriter(io.Discard), paths: map[string]*scanPath{}}
+	sp := testScanPath(0, 2, 1, 0)
+	sp.n, sp.sum, sp.sum2, sp.dwell = 10, 0, 0, 1
+	q.paths[sp.fp] = sp
+	t0 := time.Now().Add(-1500 * time.Millisecond)
+	q.cts = []ctsSample{{t: t0}, {t: t0.Add(time.Second)}}
+	q.pending = []scanPick{{t: t0.Add(1100 * time.Millisecond), fp: sp.fp, round: 1, dwell: 1, ok: true}}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		q.mu.Lock()
+		q.cts = append(q.cts, ctsSample{t: t0.Add(2 * time.Second)})
+		q.mu.Unlock()
+	}()
+	if err := q.drain(); err != nil {
+		t.Fatal(err)
+	}
+	if sp.n != 11 || len(q.pending) != 0 {
+		t.Errorf("%d samples, %d picks pending; want 11 and 0", sp.n, len(q.pending))
+	}
+}
+
+// TestSelfTestPicks checks that no pick of the self-test stays pending and is
+// later counted as a pick of the scan.
+func TestSelfTestPicks(t *testing.T) {
+	q := &pathScan{log: slog.Default(), k: 7, testing: true, w: bufio.NewWriter(io.Discard), paths: map[string]*scanPath{}}
+	sp := testScanPath(0, 2, 1, 0)
+	q.paths[sp.fp] = sp
+	t0 := time.Now().Add(-1500 * time.Millisecond)
+	q.cts = []ctsSample{{t: t0}, {t: t0.Add(time.Second)}}
+	q.pending = []scanPick{{t: t0.Add(1100 * time.Millisecond), fp: sp.fp, round: 1, dwell: 1, ok: true}}
+	q.process()
+	if q.err != nil {
+		t.Fatal(q.err)
+	}
+	if len(q.pending) != 0 || len(q.testPicks) != 1 || sp.hits != 0 {
+		t.Errorf("%d picks pending, %d self-test picks, %d hits; want 0, 1 and 0",
+			len(q.pending), len(q.testPicks), sp.hits)
 	}
 }
