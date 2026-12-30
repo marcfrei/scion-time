@@ -66,7 +66,7 @@ func pathIsEmpty(p snet.Path) bool {
 	}
 }
 
-func pathInterfaces(p snet.Path) []snet.PathInterface {
+func PathInterfaces(p snet.Path) []snet.PathInterface {
 	if p == nil {
 		return nil
 	}
@@ -87,11 +87,7 @@ func pathInterfaces(p snet.Path) []snet.PathInterface {
 }
 
 func PathFingerprint(p snet.Path) string {
-	return snet.Fingerprint(pathInterfaces(p)).String()
-}
-
-func PathInterfaces(p snet.Path) []snet.PathInterface {
-	return pathInterfaces(p)
+	return snet.Fingerprint(PathInterfaces(p)).String()
 }
 
 // PreselectedPaths returns the paths of ps whose fingerprints are listed in
@@ -136,7 +132,7 @@ func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
 		if p == nil {
 			continue
 		}
-		ifaces := pathInterfaces(p)
+		ifaces := PathInterfaces(p)
 		pathLen := len(ifaces)
 		if pathLen < 2 && (!pathIsEmpty(p) || numPaths != 1) {
 			panic(fmt.Sprintf("unexpected path (type=%T, ifaces=%d)", p, pathLen))
@@ -154,7 +150,7 @@ func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
 		tieCount := 0
 
 		for i, p := range candidates {
-			ifaces := pathInterfaces(p)
+			ifaces := PathInterfaces(p)
 			pathLen := len(ifaces)
 			if pathLen < 2 && (!pathIsEmpty(p) || numPaths != 1) {
 				panic(fmt.Sprintf("unexpected path (type=%T, ifaces=%d)", p, pathLen))
@@ -206,7 +202,7 @@ func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
 		}
 
 		p := candidates[selIdx]
-		for _, iface := range pathInterfaces(p) {
+		for _, iface := range PathInterfaces(p) {
 			coveredIfaces[iface]++
 		}
 		selected = append(selected, p)
