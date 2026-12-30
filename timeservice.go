@@ -61,8 +61,6 @@ const (
 	dispatcherModeInternal = "internal"
 	authModeNTS            = "nts"
 	authModeSPAO           = "spao"
-	clockAlgoNtimed        = "ntimed"
-	clockAlgoPI            = "pi"
 
 	tlsCertReloadInterval = time.Minute * 10
 
