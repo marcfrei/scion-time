@@ -183,7 +183,7 @@ func NewReferenceClock(log *slog.Logger, dev string, offset time.Duration) *Refe
 }
 
 func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	fd, err := unix.Open(c.dev, unix.O_RDWR, 0)
 	if err != nil {
 		c.log.LogAttrs(ctx, slog.LevelError,
@@ -191,7 +191,7 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.String("dev", c.dev),
 			slog.Any("error", err),
 		)
-		return time.Time{}, 0, err
+		return 0, err
 	}
 	defer func() {
 		if err := unix.Close(fd); err != nil {
@@ -216,7 +216,7 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.String("dev", c.dev),
 			slog.Uint64("errno", uint64(errno)),
 		)
-		return time.Time{}, 0, errno
+		return 0, errno
 	}
 
 	offset := phc.Sub(sys)
@@ -229,5 +229,5 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 		slog.Duration("offset", offset),
 	)
 
-	return sys, offset, nil
+	return offset, nil
 }

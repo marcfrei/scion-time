@@ -33,6 +33,30 @@ func TimestampFromOOBData(oob []byte) (time.Time, error) {
 	return time.Time{}, errTimestampNotFound
 }
 
+func HardwareTimestamping(iface string) bool {
+	return false
+}
+
+func SetTimestampingClocks(m map[string]string) {}
+
+type TimestampingClock struct{}
+
+func NewTimestampingClock(iface string, index int) (*TimestampingClock, error) {
+	return &TimestampingClock{}, nil
+}
+
+func (c *TimestampingClock) Device() string {
+	return ""
+}
+
+func (c *TimestampingClock) Now() time.Time {
+	return time.Now().UTC()
+}
+
+func (c *TimestampingClock) Epoch() uint64 {
+	return 0
+}
+
 func EnableRXTimestamping(conn syscall.Conn, iface string, index int) error {
 	return errUnsupportedOperation
 }

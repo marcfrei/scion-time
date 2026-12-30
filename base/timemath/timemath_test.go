@@ -162,6 +162,11 @@ func TestMedian(t *testing.T) {
 			input: []time.Duration{-10, 20, -30, 40, -50, 60},
 			want:  5,
 		},
+		{
+			name:  "Large values",
+			input: []time.Duration{math.MaxInt64, math.MaxInt64 - 1},
+			want:  math.MaxInt64 - 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -254,6 +259,11 @@ func TestFaultTolerantMidpoint(t *testing.T) {
 			name:  "Mixed positive and negative values",
 			input: []time.Duration{-10, 20, -30, 40, -50, 60},
 			want:  5,
+		},
+		{
+			name:  "Large values",
+			input: []time.Duration{math.MaxInt64, math.MaxInt64 - 1, math.MaxInt64 - 2, math.MaxInt64 - 3},
+			want:  math.MaxInt64 - 2,
 		},
 	}
 

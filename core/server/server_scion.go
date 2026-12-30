@@ -7,8 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/gopacket/gopacket"
 
@@ -21,8 +19,6 @@ import (
 
 	"example.com/scion-time/base/logbase"
 	"example.com/scion-time/base/metrics"
-
-	"example.com/scion-time/core/timebase"
 
 	"example.com/scion-time/net/ntp"
 	"example.com/scion-time/net/nts"
@@ -80,15 +76,13 @@ func runSCIONServer(ctx context.Context, log *slog.Logger, mtrcs *scionServerMet
 	}
 	localConnPort := localAddr.Port
 
-	index := -1
-	if t := strings.Split(localHostIface, "%"); len(t) == 2 {
-		i, err := strconv.Atoi(t[1])
-		if err == nil {
-			localHostIface, index = t[0], i
-		}
+	localHostIface, index := udp.SplitZone(localHostIface)
+	tsclk, err := udp.NewTimestampingClock(localHostIface, index)
+	if err != nil {
+		logbase.FatalContext(ctx, log, "failed to open timestamping clock", slog.Any("error", err))
 	}
+	hwts := udp.HardwareTimestamping(localHostIface)
 	txTimestamping := localHostPort != scion.EndhostPort
-	var err error
 	if txTimestamping {
 		err = udp.EnableTimestamping(conn, localHostIface, index)
 	} else {
@@ -150,11 +144,11 @@ func runSCIONServer(ctx context.Context, log *slog.Logger, mtrcs *scionServerMet
 			continue
 		}
 		oob = oob[:oobn]
-		rxt, err := udp.TimestampFromOOBData(oob)
-		if err != nil {
+		rxt, rxtErr := udp.TimestampFromOOBData(oob)
+		if rxtErr != nil {
 			oob = oob[:0]
-			rxt = timebase.Now()
-			log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", err))
+			rxt = tsclk.Now()
+			log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", rxtErr))
 		}
 		buf = buf[:n]
 		mtrcs.pktsReceived.Inc()
@@ -390,6 +384,9 @@ func runSCIONServer(ctx context.Context, log *slog.Logger, mtrcs *scionServerMet
 					slog.Int("l4_dst_port", int(udpLayer.DstPort)))
 				continue
 			}
+			if rxtErr != nil && hwts {
+				continue
+			}
 
 			var (
 				authOpt *slayers.EndToEndOption
@@ -513,7 +510,7 @@ func runSCIONServer(ctx context.Context, log *slog.Logger, mtrcs *scionServerMet
 				slog.Any("data", ntp.PacketLogValuer{Pkt: &ntpreq}),
 			)
 
-			var txt0 time.Time
+			txt0 := tsclk.Now()
 			var ntpresp ntp.Packet
 			handleRequest(clientID, &ntpreq, &rxt, &txt0, &ntpresp)
 
@@ -620,14 +617,22 @@ func runSCIONServer(ctx context.Context, log *slog.Logger, mtrcs *scionServerMet
 				var id uint32
 				txt1, id, err = udp.ReadTXTimestamp(conn, xtxid)
 				if err != nil {
-					txt1 = txt0
 					log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
-						slog.Any("error", err))
+						slog.String("to", clientID), slog.Any("error", err))
+					txt1 = txt0
 				} else if id != xtxid {
-					txt1 = txt0
 					log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
-						slog.Uint64("id", uint64(id)), slog.Uint64("expected", uint64(xtxid)))
+						slog.String("to", clientID),
+						slog.Uint64("id", uint64(id)),
+						slog.Uint64("expected", uint64(xtxid)))
+					txt1 = txt0
 					txid = id + 1
+				} else if txt1.Before(txt0) {
+					log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
+						slog.String("to", clientID),
+						slog.String("cause", "unexpected timestamp"),
+						slog.Duration("diff", txt1.Sub(txt0)))
+					txt1 = txt0
 				}
 			}
 			updateTXTimestamp(clientID, rxt, &txt1)

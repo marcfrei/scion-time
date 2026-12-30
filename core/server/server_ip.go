@@ -5,16 +5,12 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"example.com/scion-time/base/logbase"
 	"example.com/scion-time/base/metrics"
-
-	"example.com/scion-time/core/timebase"
 
 	"example.com/scion-time/net/ntp"
 	"example.com/scion-time/net/nts"
@@ -52,14 +48,13 @@ func newIPServerMetrics() *ipServerMetrics {
 func runIPServer(ctx context.Context, log *slog.Logger, mtrcs *ipServerMetrics,
 	conn *net.UDPConn, iface string, dscp uint8, provider *ntske.Provider) {
 	defer func() { _ = conn.Close() }()
-	index := -1
-	if t := strings.Split(iface, "%"); len(t) == 2 {
-		i, err := strconv.Atoi(t[1])
-		if err == nil {
-			iface, index = t[0], i
-		}
+	iface, index := udp.SplitZone(iface)
+	tsclk, err := udp.NewTimestampingClock(iface, index)
+	if err != nil {
+		logbase.FatalContext(ctx, log, "failed to open timestamping clock", slog.Any("error", err))
 	}
-	err := udp.EnableTimestamping(conn, iface, index)
+	hwts := udp.HardwareTimestamping(iface)
+	err = udp.EnableTimestamping(conn, iface, index)
 	if err != nil {
 		log.LogAttrs(ctx, slog.LevelError, "failed to enable timestamping", slog.Any("error", err))
 	}
@@ -86,9 +81,12 @@ func runIPServer(ctx context.Context, log *slog.Logger, mtrcs *ipServerMetrics,
 		oob = oob[:oobn]
 		rxt, err := udp.TimestampFromOOBData(oob)
 		if err != nil {
-			oob = oob[:0]
-			rxt = timebase.Now()
 			log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", err))
+			if hwts {
+				continue
+			}
+			oob = oob[:0]
+			rxt = tsclk.Now()
 		}
 		buf = buf[:n]
 		mtrcs.pktsReceived.Inc()
@@ -159,7 +157,7 @@ func runIPServer(ctx context.Context, log *slog.Logger, mtrcs *ipServerMetrics,
 			slog.Any("data", ntp.PacketLogValuer{Pkt: &ntpreq}),
 		)
 
-		var txt0 time.Time
+		txt0 := tsclk.Now()
 		var ntpresp ntp.Packet
 		handleRequest(clientID, &ntpreq, &rxt, &txt0, &ntpresp)
 
@@ -197,14 +195,22 @@ func runIPServer(ctx context.Context, log *slog.Logger, mtrcs *ipServerMetrics,
 		txid++
 		txt1, id, err := udp.ReadTXTimestamp(conn, xtxid)
 		if err != nil {
-			txt1 = txt0
 			log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
-				slog.Any("error", err))
+				slog.String("to", clientID), slog.Any("error", err))
+			txt1 = txt0
 		} else if id != xtxid {
-			txt1 = txt0
 			log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
-				slog.Uint64("id", uint64(id)), slog.Uint64("expected", uint64(xtxid)))
+				slog.String("to", clientID),
+				slog.Uint64("id", uint64(id)),
+				slog.Uint64("expected", uint64(xtxid)))
+			txt1 = txt0
 			txid = id + 1
+		} else if txt1.Before(txt0) {
+			log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
+				slog.String("to", clientID),
+				slog.String("cause", "unexpected timestamp"),
+				slog.Duration("diff", txt1.Sub(txt0)))
+			txt1 = txt0
 		}
 		updateTXTimestamp(clientID, rxt, &txt1)
 

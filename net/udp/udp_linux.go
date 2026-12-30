@@ -2,12 +2,17 @@ package udp
 
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
+	"errors"
+	"strconv"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"example.com/scion-time/base/timebase"
 )
 
 func TimestampFromOOBData(oob []byte) (time.Time, error) {
@@ -111,6 +116,99 @@ func initNetworkInterface(fd int, ifname string, filter int32) error {
 	return nil
 }
 
+var errNoPHC = errors.New("network interface has no PTP hardware clock")
+
+// HardwareTimestamping reports whether sockets configured with
+// EnableTimestamping(conn, iface, index) receive hardware timestamps, which
+// come from a PTP hardware clock instead of CLOCK_REALTIME.
+func HardwareTimestamping(iface string) bool {
+	return iface != ""
+}
+
+// timestampingClocks maps network interfaces to the PTP hardware clocks that
+// timestamp their packets, for drivers that report an incorrect clock.
+var timestampingClocks map[string]string
+
+// SetTimestampingClocks sets the PTP hardware clock device of network
+// interfaces, e.g. {"eth0": "/dev/ptp2"}. It must be called before any
+// timestamping clock is created.
+func SetTimestampingClocks(m map[string]string) {
+	timestampingClocks = m
+}
+
+// TimestampingClock is the clock that timestamps packets on sockets configured
+// with EnableTimestamping(conn, iface, index): the PTP hardware clock with the
+// given index or, if index is negative, the one of network interface iface as
+// set by SetTimestampingClocks or reported by its driver. Without hardware
+// timestamping, it is CLOCK_REALTIME.
+type TimestampingClock struct {
+	dev     string
+	clockID int32
+	epoch   *atomic.Uint64
+}
+
+func NewTimestampingClock(iface string, index int) (*TimestampingClock, error) {
+	if !HardwareTimestamping(iface) {
+		epoch, err := timebase.ClockEpoch(unix.CLOCK_REALTIME)
+		if err != nil {
+			return nil, err
+		}
+		return &TimestampingClock{clockID: unix.CLOCK_REALTIME, epoch: epoch}, nil
+	}
+	var dev string
+	if index >= 0 {
+		dev = "/dev/ptp" + strconv.Itoa(index)
+	} else {
+		dev = timestampingClocks[iface]
+		if dev == "" {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+			if err != nil {
+				return nil, err
+			}
+			info, err := unix.IoctlGetEthtoolTsInfo(fd, iface)
+			_ = unix.Close(fd)
+			if err != nil {
+				return nil, err
+			}
+			if info.Phc_index < 0 {
+				return nil, errNoPHC
+			}
+			dev = "/dev/ptp" + strconv.Itoa(int(info.Phc_index))
+		}
+	}
+	fd, err := unix.Open(dev, unix.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	clockID := unix.FdToClockID(fd)
+	epoch, err := timebase.ClockEpoch(clockID)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	return &TimestampingClock{dev: dev, clockID: clockID, epoch: epoch}, nil
+}
+
+// Device returns the device path of the PTP hardware clock,
+// or "" for CLOCK_REALTIME.
+func (c *TimestampingClock) Device() string {
+	return c.dev
+}
+
+func (c *TimestampingClock) Now() time.Time {
+	var ts unix.Timespec
+	err := unix.ClockGettime(c.clockID, &ts)
+	if err != nil {
+		panic(err)
+	}
+	return time.Unix(ts.Unix()).UTC()
+}
+
+// Epoch returns the number of steps of the clock made by this process.
+func (c *TimestampingClock) Epoch() uint64 {
+	return c.epoch.Load()
+}
+
 func EnableRXTimestamping(conn syscall.Conn, iface string, index int) error {
 	return configureTimestamping(conn, iface, index, false)
 }
@@ -155,7 +253,7 @@ func configureTimestamping(conn syscall.Conn, iface string, index int, tx bool) 
 			unix.SOF_TIMESTAMPING_OPT_TSONLY
 	}
 
-	if iface != "" {
+	if HardwareTimestamping(iface) {
 		sockopts |= unix.SOF_TIMESTAMPING_RAW_HARDWARE |
 			unix.SOF_TIMESTAMPING_RX_HARDWARE
 		if tx {

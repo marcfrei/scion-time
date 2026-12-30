@@ -23,7 +23,7 @@ func NewReferenceClock(log *slog.Logger, unit int) *ReferenceClock {
 }
 
 func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	deadline, deadlineSet := ctx.Deadline()
 	const maxNumRetries = 8
 	numRetries := 0
@@ -31,12 +31,12 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 		if !c.shm.initialized {
 			err := initSegment(&c.shm, c.unit)
 			if err != nil {
-				if numRetries != maxNumRetries && deadlineSet && time.Now().UTC().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					time.Sleep(0)
 					numRetries++
 					continue
 				}
-				return time.Time{}, 0, err
+				return 0, err
 			}
 		}
 
@@ -52,12 +52,12 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 				slog.Int64("count", int64(t.count)),
 				slog.Int64("valid", int64(t.valid)),
 			)
-			if numRetries != maxNumRetries && deadlineSet && time.Now().UTC().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				time.Sleep(0)
 				numRetries++
 				continue
 			}
-			return time.Time{}, 0, errNoSample
+			return 0, errNoSample
 		}
 
 		c.shm.time.valid = 0
@@ -86,6 +86,6 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.Duration("offset", offset),
 		)
 
-		return receiveTime, offset, nil
+		return offset, nil
 	}
 }

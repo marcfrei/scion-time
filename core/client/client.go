@@ -10,15 +10,21 @@ import (
 
 	"github.com/scionproto/scion/pkg/snet"
 
-	"example.com/scion-time/core/measurements"
-	"example.com/scion-time/core/timebase"
-
+	"example.com/scion-time/base/timemath"
 	"example.com/scion-time/net/udp"
 )
 
 type ReferenceClock interface {
-	MeasureClockOffset(ctx context.Context) (time.Time, time.Duration, error)
+	MeasureClockOffset(ctx context.Context) (time.Duration, error)
 }
+
+// After a first response, a single exchange of a burst times out after
+// exchangeTimeoutRTTs times the last round trip time, at least
+// exchangeTimeoutMin.
+const (
+	exchangeTimeoutMin  = 100 * time.Millisecond
+	exchangeTimeoutRTTs = 4
+)
 
 type ReferenceClockClient struct {
 	numOpsInProgress uint32
@@ -38,11 +44,11 @@ func init() {
 }
 
 func MeasureClockOffsetIP(ctx context.Context, log *slog.Logger,
-	ntpc *IPClient, localAddr, remoteAddr *net.UDPAddr) (
-	ts time.Time, off time.Duration, err error) {
+	ntpc *IPClient, localAddr, remoteAddr *net.UDPAddr, offset time.Duration) (
+	off time.Duration, err error) {
 	mtrcs := ipMetrics.Load()
 
-	var nerr, n int
+	var n int
 	log.LogAttrs(ctx, slog.LevelDebug, "measuring clock offset",
 		slog.Any("to", remoteAddr),
 	)
@@ -51,84 +57,64 @@ func MeasureClockOffsetIP(ctx context.Context, log *slog.Logger,
 	} else {
 		n = 1
 	}
-	for i := range n {
-		t, o, e := ntpc.measureClockOffsetIP(ctx, mtrcs, localAddr, remoteAddr)
+	deadline, deadlineSet := ctx.Deadline()
+	for range n {
+		o, e := ntpc.measureClockOffsetIP(ctx, mtrcs, localAddr, remoteAddr, offset)
 		if e == nil {
-			ts, off, err = t, o, e
-			if ntpc.InInterleavedMode() {
-				break
-			}
-		} else {
-			if nerr == i {
-				err = e
-			}
-			nerr++
-			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
-				slog.Any("to", remoteAddr),
-				slog.Any("error", e),
-			)
+			off, err = o, e
+			break
+		}
+		err = e
+		log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
+			slog.Any("to", remoteAddr),
+			slog.Any("error", e),
+		)
+		if errors.Is(e, ErrFilterRejected) || ctx.Err() != nil ||
+			deadlineSet && !time.Now().Before(deadline) {
+			break
 		}
 	}
 	return
 }
 
-func collectMeasurements(ctx context.Context, ms []measurements.Measurement, msc chan measurements.Measurement) int {
-	i := 0
-	j := 0
-	n := len(ms)
-loop:
-	for i != n {
-		select {
-		case m := <-msc:
-			if m.Error == nil {
-				if j != n {
-					ms[j] = m
-					j++
-				}
-			}
-			i++
-		case <-ctx.Done():
-			break loop
-		}
-	}
-	ts := timebase.Now()
-	for j != n {
-		ms[j] = measurements.Measurement{Timestamp: ts}
-		j++
-	}
-	go func(n int) { // drain channel
-		for n != 0 {
-			<-msc
-			n--
-		}
-	}(n - i)
-	return j
-}
-
 func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
-	ntpcs []*SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, ps []snet.Path) (
-	time.Time, time.Duration, error) {
+	ntpcs []*SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, ps []snet.Path,
+	offset time.Duration) (
+	time.Duration, error) {
 	mtrcs := scionMetrics.Load()
 
-	const maxFailures = 3
+	const (
+		maxFailures       = 3
+		maxSharedFailures = 120
+	)
 
 	prevps := make([]snet.Path, len(ntpcs))
 	sps := make([]snet.Path, len(ntpcs))
 	nsps := 0
+	numHealthy := 0
 	for i, c := range ntpcs {
 		pfp := c.Path()
 		if pfp == "" {
 			continue
 		}
 		for j := range len(ps) {
-			if p := ps[j]; snet.Fingerprint(pathInterfaces(p)).String() == pfp {
+			if p := ps[j]; PathFingerprint(p) == pfp {
 				ps[j] = ps[len(ps)-1]
 				ps = ps[:len(ps)-1]
 				prevps[i] = p
 				break
 			}
 		}
-		if prevps[i] != nil && c.Failures() <= maxFailures {
+		if prevps[i] != nil && c.Failures() == 0 {
+			numHealthy++
+		}
+	}
+	// Replace failing paths only while another path works. If all paths fail,
+	// the server or the local network is likely down, and new paths would not
+	// help unless the outage persists.
+	for i, c := range ntpcs {
+		if prevps[i] != nil && (c.Failures() <= maxFailures ||
+			numHealthy == 0 && c.Failures() <= maxSharedFailures) {
 			sps[i] = prevps[i]
 			nsps++
 		}
@@ -148,22 +134,22 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 		}
 	}
 	if nsps == 0 {
-		return time.Time{}, 0, errNoPath
+		return 0, errNoPath
 	}
 
-	ms := make([]measurements.Measurement, nsps)
-	msc := make(chan measurements.Measurement)
+	offs := make([]time.Duration, nsps)
+	offc := make(chan time.Duration)
 	for i := range len(ntpcs) {
 		if sps[i] == nil {
 			continue
 		}
 		go func(ctx context.Context, log *slog.Logger, mtrcs *scionClientMetrics,
-			ntpc *SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, p snet.Path) {
+			ntpc *SCIONClient, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, p snet.Path,
+			offset time.Duration) {
 			var err error
-			var ts time.Time
 			var off time.Duration
-			var nerr, n int
-			via := snet.Fingerprint(pathInterfaces(p)).String()
+			var n int
+			via := PathFingerprint(p)
 			log.LogAttrs(ctx, slog.LevelDebug, "measuring clock offset",
 				slog.Any("to", remoteAddr),
 				slog.String("via", via),
@@ -174,40 +160,45 @@ func MeasureClockOffsetSCION(ctx context.Context, log *slog.Logger,
 			} else {
 				n = 1
 			}
-			for j := range n {
-				t, o, e := ntpc.measureClockOffsetSCION(ctx, mtrcs, localAddr, remoteAddr, publicIP, p)
+			deadline, deadlineSet := ctx.Deadline()
+			for range n {
+				o, e := ntpc.measureClockOffsetSCION(ctx, mtrcs, localAddr, remoteAddr, publicIP, p, offset)
 				if e == nil {
-					ts, off, err = t, o, e
-					if ntpc.InInterleavedMode() {
-						break
-					}
-				} else {
-					if nerr == j {
-						err = e
-					}
-					nerr++
-					log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
-						slog.Any("to", remoteAddr),
-						slog.String("via", via),
-						slog.Any("error", e),
-					)
+					off, err = o, e
+					break
+				}
+				err = e
+				log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
+					slog.Any("to", remoteAddr),
+					slog.String("via", via),
+					slog.Any("error", e),
+				)
+				if errors.Is(e, ErrFilterRejected) || ctx.Err() != nil ||
+					deadlineSet && !time.Now().Before(deadline) {
+					break
 				}
 			}
-			msc <- measurements.Measurement{
-				Timestamp: ts,
-				Offset:    off,
-				Error:     err,
+			log.LogAttrs(ctx, slog.LevelInfo, "measured clock offset",
+				slog.String("via", via),
+				slog.Any("path", p),
+				slog.Duration("offset", off),
+				slog.Any("error", err),
+			)
+			if err != nil {
+				off = 0 // failed measurements count as offset 0
 			}
-		}(ctx, log, mtrcs, ntpcs[i], localAddr, remoteAddr, publicIP, sps[i])
+			offc <- off
+		}(ctx, log, mtrcs, ntpcs[i], localAddr, remoteAddr, publicIP, sps[i], offset)
 	}
-	collectMeasurements(ctx, ms, msc)
-	m := measurements.FaultTolerantMidpoint(ms)
-	return m.Timestamp, m.Offset, m.Error
+	for i := range offs {
+		offs[i] = <-offc
+	}
+	return timemath.FaultTolerantMidpoint(offs), nil
 }
 
 func (c *ReferenceClockClient) MeasureClockOffsets(ctx context.Context,
-	refclks []ReferenceClock, ms []measurements.Measurement) {
-	if len(ms) != len(refclks) {
+	refclks []ReferenceClock, offs []time.Duration) {
+	if len(offs) != len(refclks) {
 		panic("number of result offsets must be equal to the number of reference clocks")
 	}
 	swapped := atomic.CompareAndSwapUint32(&c.numOpsInProgress, 0, 1)
@@ -221,16 +212,17 @@ func (c *ReferenceClockClient) MeasureClockOffsets(ctx context.Context,
 		}
 	}(&c.numOpsInProgress)
 
-	msc := make(chan measurements.Measurement)
+	offc := make(chan time.Duration)
 	for _, refclk := range refclks {
 		go func(ctx context.Context, refclk ReferenceClock) {
-			ts, off, err := refclk.MeasureClockOffset(ctx)
-			msc <- measurements.Measurement{
-				Timestamp: ts,
-				Offset:    off,
-				Error:     err,
+			off, err := refclk.MeasureClockOffset(ctx)
+			if err != nil {
+				off = 0 // failed measurements count as offset 0
 			}
+			offc <- off
 		}(ctx, refclk)
 	}
-	collectMeasurements(context.Background(), ms, msc)
+	for i := range offs {
+		offs[i] = <-offc
+	}
 }

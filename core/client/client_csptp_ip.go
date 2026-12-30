@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"time"
 
-	"example.com/scion-time/core/timebase"
 	"example.com/scion-time/net/csptp"
 	"example.com/scion-time/net/udp"
 )
@@ -15,10 +14,11 @@ import (
 type CSPTPClientIP struct {
 	Log        *slog.Logger
 	DSCP       uint8
+	tsclk      *udp.TimestampingClock
 	sequenceID uint16
 }
 
-func readCSPTPReplyIP(ctx context.Context, log *slog.Logger,
+func readCSPTPReplyIP(ctx context.Context, log *slog.Logger, tsclk *udp.TimestampingClock,
 	conn *net.UDPConn, remoteAddr netip.Addr, deadline time.Time, deadlineSet bool,
 	messageType uint8, sequenceID uint16, replies *csptpReplies) error {
 	buf := make([]byte, csptp.MaxMessageLength)
@@ -31,7 +31,7 @@ rxloop:
 		oob = oob[:cap(oob)]
 		n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Any("error", err))
 				continue
 			}
@@ -39,7 +39,7 @@ rxloop:
 		}
 		if flags != 0 {
 			err = errUnexpectedPacketFlags
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Int("flags", flags))
 				continue
 			}
@@ -47,8 +47,9 @@ rxloop:
 		}
 		oob = oob[:oobn]
 		rxt, err := udp.TimestampFromOOBData(oob)
+		rxtOK := err == nil
 		if err != nil {
-			rxt = timebase.Now()
+			rxt = tsclk.Now()
 			log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", err))
 		}
 		buf = buf[:n]
@@ -56,7 +57,7 @@ rxloop:
 		var respmsg csptp.Message
 		err = csptp.DecodeMessage(&respmsg, buf)
 		if err != nil {
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet payload", slog.Any("error", err))
 				continue
 			}
@@ -65,7 +66,7 @@ rxloop:
 
 		if len(buf) != int(respmsg.MessageLength) {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 				continue
 			}
@@ -74,20 +75,20 @@ rxloop:
 
 		if respmsg.SequenceID != sequenceID || respmsg.MessageType() != messageType {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 				continue
 			}
 			return err
 		}
 
-		reply := csptpReply{msg: respmsg, rxt: rxt, ok: true}
+		reply := csptpReply{msg: respmsg, rxt: rxt, msgOK: true, rxtOK: rxtOK}
 
 		switch messageType {
 		case csptp.MessageTypeSync:
 			if srcAddr.Compare(netip.AddrPortFrom(remoteAddr, csptp.EventPortIP)) != 0 {
 				err = errUnexpectedPacketSource
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet: unexpected source")
 					continue
 				}
@@ -99,7 +100,7 @@ rxloop:
 				var tlvhdr csptp.TLVHeader
 				err := csptp.DecodeTLVHeader(&tlvhdr, tlvbuf)
 				if err != nil {
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -107,7 +108,7 @@ rxloop:
 				}
 				if len(tlvbuf) < int(tlvhdr.Length) {
 					err = errUnexpectedPacket
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -117,7 +118,7 @@ rxloop:
 			}
 			if len(tlvbuf) != 0 {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 					continue
 				}
@@ -126,7 +127,7 @@ rxloop:
 
 			if respmsg.FlagField&csptp.FlagTwoStep != csptp.FlagTwoStep { // TODO: support one-step
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received one-step Sync message")
 					continue
 				}
@@ -140,7 +141,7 @@ rxloop:
 		case csptp.MessageTypeFollowUp:
 			if srcAddr.Compare(netip.AddrPortFrom(remoteAddr, csptp.GeneralPortIP)) != 0 {
 				err = errUnexpectedPacketSource
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet: unexpected source")
 					continue
 				}
@@ -153,7 +154,7 @@ rxloop:
 				var tlvhdr csptp.TLVHeader
 				err := csptp.DecodeTLVHeader(&tlvhdr, tlvbuf)
 				if err != nil {
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -161,7 +162,7 @@ rxloop:
 				}
 				if len(tlvbuf) < int(tlvhdr.Length) {
 					err = errUnexpectedPacket
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -171,7 +172,7 @@ rxloop:
 					var tlv csptp.ResponseTLV
 					err := csptp.DecodeResponseTLV(&tlv, tlvbuf)
 					if err != nil {
-						if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+						if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 							log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet payload", slog.Any("error", err))
 							continue rxloop
 						}
@@ -184,7 +185,7 @@ rxloop:
 						tlv.OrganizationSubType[1] != csptp.OrganizationSubTypeResponse1 ||
 						tlv.OrganizationSubType[2] != csptp.OrganizationSubTypeResponse2 {
 						err = errUnexpectedPacket
-						if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+						if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 							log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 							continue rxloop
 						}
@@ -196,7 +197,7 @@ rxloop:
 			}
 			if len(tlvbuf) != 0 {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 					continue
 				}
@@ -204,7 +205,7 @@ rxloop:
 			}
 			if !resptlvOk {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 					continue
 				}
@@ -223,21 +224,28 @@ rxloop:
 
 func (c *CSPTPClientIP) MeasureClockOffset(ctx context.Context, localAddr, remoteAddr netip.Addr) (
 	timestamp time.Time, offset time.Duration, err error) {
+	iface, index := udp.SplitZone(localAddr.Zone())
+	if c.tsclk == nil {
+		c.tsclk, err = udp.NewTimestampingClock(iface, index)
+		if err != nil {
+			return time.Time{}, 0, err
+		}
+	}
 	deadline, deadlineSet := ctx.Deadline()
 	econn, err := openCSPTPConn(ctx, c.Log, c.DSCP,
-		localAddr, localAddr.Zone(), 0, deadline, deadlineSet)
+		localAddr, iface, index, 0, deadline, deadlineSet)
 	if err != nil {
 		return time.Time{}, 0, err
 	}
 	defer func() { _ = econn.Close() }()
 	gconn, err := openCSPTPConn(ctx, c.Log, c.DSCP,
-		localAddr, localAddr.Zone(), 0, deadline, deadlineSet)
+		localAddr, iface, index, 0, deadline, deadlineSet)
 	if err != nil {
 		return time.Time{}, 0, err
 	}
 	defer func() { _ = gconn.Close() }()
 
-	var cTxTime0, cTxTime1 time.Time
+	epoch := c.tsclk.Epoch()
 
 	buf := make([]byte, csptp.MaxMessageLength)
 	var n int
@@ -257,8 +265,9 @@ func (c *CSPTPClientIP) MeasureClockOffset(ctx context.Context, localAddr, remot
 		return time.Time{}, 0, errWrite
 	}
 	cTxTime0, id, err := udp.ReadTXTimestamp(econn, 0)
+	txtsOK := err == nil && id == 0
 	if err != nil || id != 0 {
-		cTxTime0 = timebase.Now()
+		cTxTime0 = c.tsclk.Now()
 		c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp", slog.Any("error", err))
 	}
 
@@ -277,22 +286,20 @@ func (c *CSPTPClientIP) MeasureClockOffset(ctx context.Context, localAddr, remot
 	if n != len(buf) {
 		return time.Time{}, 0, errWrite
 	}
-	cTxTime1, id, err = udp.ReadTXTimestamp(gconn, 0)
+	_, id, err = udp.ReadTXTimestamp(gconn, 0)
 	if err != nil || id != 0 {
-		cTxTime1 = timebase.Now()
 		c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp", slog.Any("error", err))
 	}
-	_ = cTxTime1
 
 	var replies csptpReplies
 	rxerrch := make(chan error, 2)
 	go func() {
-		rxerrch <- readCSPTPReplyIP(ctx, c.Log,
+		rxerrch <- readCSPTPReplyIP(ctx, c.Log, c.tsclk,
 			econn, remoteAddr, deadline, deadlineSet,
 			csptp.MessageTypeSync, c.sequenceID, &replies)
 	}()
 	go func() {
-		rxerrch <- readCSPTPReplyIP(ctx, c.Log,
+		rxerrch <- readCSPTPReplyIP(ctx, c.Log, c.tsclk,
 			gconn, remoteAddr, deadline, deadlineSet,
 			csptp.MessageTypeFollowUp, c.sequenceID, &replies)
 	}()
@@ -307,7 +314,7 @@ func (c *CSPTPClientIP) MeasureClockOffset(ctx context.Context, localAddr, remot
 	syncReply := replies.sync
 	followUpReply := replies.followUp
 	replies.mu.Unlock()
-	if !syncReply.ok || !followUpReply.ok {
+	if !syncReply.msgOK || !followUpReply.msgOK {
 		return time.Time{}, 0, errUnexpectedPacket
 	}
 
@@ -324,6 +331,11 @@ func (c *CSPTPClientIP) MeasureClockOffset(ctx context.Context, localAddr, remot
 		slog.Any("respmsg1", &respmsg1),
 		slog.Any("resptlv", &resptlv),
 	)
+
+	if udp.HardwareTimestamping(iface) && (!txtsOK || !syncReply.rxtOK) ||
+		c.tsclk.Epoch() != epoch {
+		return time.Time{}, 0, errUnusableTimestamps
+	}
 
 	t0 := cTxTime0
 	t1 := csptp.TimeFromTimestamp(resptlv.RequestIngressTimestamp)

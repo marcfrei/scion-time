@@ -14,6 +14,9 @@ import (
 	"example.com/scion-time/net/udp"
 )
 
+// Maximum number of cookies a client keeps, see RFC 8915, section 5.7.
+const maxNumCookies = 8
+
 var (
 	errNoCookies   = errors.New("unexpected NTS-KE meta data: no cookies")
 	errUnknownAlgo = errors.New("unexpected NTS-KE meta data: unknown algorithm")
@@ -48,7 +51,7 @@ func logData(ctx context.Context, log *slog.Logger, data Data) {
 
 func (f *Fetcher) exchangeKeys(ctx context.Context) error {
 	if f.QUIC.Enabled {
-		conn, _, err := dialQUIC(f.Log, f.QUIC.LocalAddr, f.QUIC.RemoteAddr, f.QUIC.PublicIP, f.QUIC.ControlPlaneConnector,
+		conn, _, err := dialQUIC(ctx, f.Log, f.QUIC.LocalAddr, f.QUIC.RemoteAddr, f.QUIC.PublicIP, f.QUIC.ControlPlaneConnector,
 			&f.TLSConfig)
 		if err != nil {
 			return err
@@ -73,10 +76,11 @@ func (f *Fetcher) exchangeKeys(ctx context.Context) error {
 		var err error
 		var conn *tls.Conn
 		serverAddr := net.JoinHostPort(f.TLSConfig.ServerName, f.Port)
-		conn, f.data, err = dialTLS(serverAddr, &f.TLSConfig)
+		conn, f.data, err = dialTLS(ctx, serverAddr, &f.TLSConfig)
 		if err != nil {
 			return err
 		}
+		defer func() { _ = conn.Close() }()
 
 		err = exchangeDataTLS(ctx, f.Log, conn, &f.data)
 		if err != nil {
@@ -95,16 +99,21 @@ func (f *Fetcher) exchangeKeys(ctx context.Context) error {
 	if f.data.Algo != AES_SIV_CMAC_256 {
 		return errUnknownAlgo
 	}
+	if n := len(f.data.Cookie); n > maxNumCookies {
+		f.data.Cookie = f.data.Cookie[n-maxNumCookies:]
+	}
 
 	logData(ctx, f.Log, f.data)
 	return nil
 }
 
-// FetchData returns either cached data or requests new Data by performing a NTS key exchange.
+// FetchData returns either cached data or requests new Data by performing a NTS
+// key exchange, which has to complete by the deadline of ctx.
 func (f *Fetcher) FetchData(ctx context.Context) (Data, error) {
 	if len(f.data.Cookie) == 0 {
 		err := f.exchangeKeys(ctx)
 		if err != nil {
+			f.data = Data{} // no cookies of an incomplete key exchange
 			return Data{}, err
 		}
 	}
@@ -113,7 +122,18 @@ func (f *Fetcher) FetchData(ctx context.Context) (Data, error) {
 	return data, nil
 }
 
-// StoreCookie stores a cookie byte slice and appends it to the cached data.
+// HasCookie reports whether FetchData returns cached data, without a key
+// exchange.
+func (f *Fetcher) HasCookie() bool {
+	return len(f.data.Cookie) != 0
+}
+
+// StoreCookie appends a cookie to the cached data. The cache is a queue of at
+// most maxNumCookies cookies: FetchData takes the oldest one, and StoreCookie
+// drops the oldest one if the cache is full.
 func (f *Fetcher) StoreCookie(cookie []byte) {
 	f.data.Cookie = append(f.data.Cookie, cookie)
+	if n := len(f.data.Cookie); n > maxNumCookies {
+		f.data.Cookie = f.data.Cookie[n-maxNumCookies:]
+	}
 }

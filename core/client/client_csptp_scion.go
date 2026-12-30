@@ -13,7 +13,6 @@ import (
 	"github.com/scionproto/scion/pkg/slayers"
 	"github.com/scionproto/scion/pkg/snet"
 
-	"example.com/scion-time/core/timebase"
 	"example.com/scion-time/net/csptp"
 	"example.com/scion-time/net/ip"
 	"example.com/scion-time/net/scion"
@@ -23,10 +22,11 @@ import (
 type CSPTPClientSCION struct {
 	Log        *slog.Logger
 	DSCP       uint8
+	tsclk      *udp.TimestampingClock
 	sequenceID uint16
 }
 
-func readCSPTPReplySCION(ctx context.Context, log *slog.Logger,
+func readCSPTPReplySCION(ctx context.Context, log *slog.Logger, tsclk *udp.TimestampingClock,
 	conn *net.UDPConn, localAddr, remoteAddr udp.UDPAddr, deadline time.Time, deadlineSet bool,
 	messageType uint8, sequenceID uint16, replies *csptpReplies) error {
 	buf := make([]byte, scion.MTU)
@@ -39,7 +39,7 @@ rxloop:
 		oob = oob[:cap(oob)]
 		n, oobn, flags, _, err := conn.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Any("error", err))
 				continue
 			}
@@ -47,7 +47,7 @@ rxloop:
 		}
 		if flags != 0 {
 			err = errUnexpectedPacketFlags
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Int("flags", flags))
 				continue
 			}
@@ -55,8 +55,9 @@ rxloop:
 		}
 		oob = oob[:oobn]
 		rxt, err := udp.TimestampFromOOBData(oob)
+		rxtOK := err == nil
 		if err != nil {
-			rxt = timebase.Now()
+			rxt = tsclk.Now()
 			log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", err))
 		}
 		buf = buf[:n]
@@ -75,7 +76,7 @@ rxloop:
 		decoded := make([]gopacket.LayerType, 4)
 		err = parser.DecodeLayers(buf, &decoded)
 		if err != nil {
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet", slog.Any("error", err))
 				continue
 			}
@@ -85,7 +86,7 @@ rxloop:
 			decoded[len(decoded)-1] == slayers.LayerTypeSCMP)
 		if !validType {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet", slog.String("cause", "unexpected type or structure"))
 				continue
 			}
@@ -97,14 +98,14 @@ rxloop:
 				slog.String("cause", "unexpected SCMP message type"),
 				slog.Uint64("type", uint64(scmpLayer.TypeCode.Type())),
 				slog.Uint64("code", uint64(scmpLayer.TypeCode.Code())))
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				continue
 			}
 			return err
 		}
 		if len(buf) < int(udpLayer.Length) {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "received packet with unexpected type or structure")
 				continue
 			}
@@ -116,7 +117,7 @@ rxloop:
 			ip.CompareIPs(scionLayer.RawDstAddr, localAddr.Host.IP) == 0
 		if !validSrc || !validDst {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				if !validSrc {
 					log.LogAttrs(ctx, slog.LevelInfo, "received packet from unexpected source")
 				}
@@ -131,7 +132,7 @@ rxloop:
 		var respmsg csptp.Message
 		err = csptp.DecodeMessage(&respmsg, udpLayer.Payload)
 		if err != nil {
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet payload", slog.Any("error", err))
 				continue
 			}
@@ -140,7 +141,7 @@ rxloop:
 
 		if len(udpLayer.Payload) != int(respmsg.MessageLength) {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 				continue
 			}
@@ -149,20 +150,20 @@ rxloop:
 
 		if respmsg.SequenceID != sequenceID || respmsg.MessageType() != messageType {
 			err = errUnexpectedPacket
-			if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+			if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 				log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 				continue
 			}
 			return err
 		}
 
-		reply := csptpReply{msg: respmsg, rxt: rxt, ok: true}
+		reply := csptpReply{msg: respmsg, rxt: rxt, msgOK: true, rxtOK: rxtOK}
 
 		switch messageType {
 		case csptp.MessageTypeSync:
 			if udpLayer.SrcPort != csptp.EventPortSCION {
 				err = errUnexpectedPacketSource
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet: unexpected source")
 					continue
 				}
@@ -174,7 +175,7 @@ rxloop:
 				var tlvhdr csptp.TLVHeader
 				err := csptp.DecodeTLVHeader(&tlvhdr, tlvbuf)
 				if err != nil {
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -182,7 +183,7 @@ rxloop:
 				}
 				if len(tlvbuf) < int(tlvhdr.Length) {
 					err = errUnexpectedPacket
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -192,7 +193,7 @@ rxloop:
 			}
 			if len(tlvbuf) != 0 {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 					continue
 				}
@@ -201,7 +202,7 @@ rxloop:
 
 			if respmsg.FlagField&csptp.FlagTwoStep != csptp.FlagTwoStep { // TODO: support one-step
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received one-step Sync message")
 					continue
 				}
@@ -215,7 +216,7 @@ rxloop:
 		case csptp.MessageTypeFollowUp:
 			if udpLayer.SrcPort != csptp.GeneralPortSCION {
 				err = errUnexpectedPacketSource
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet: unexpected source")
 					continue
 				}
@@ -228,7 +229,7 @@ rxloop:
 				var tlvhdr csptp.TLVHeader
 				err := csptp.DecodeTLVHeader(&tlvhdr, tlvbuf)
 				if err != nil {
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -236,7 +237,7 @@ rxloop:
 				}
 				if len(tlvbuf) < int(tlvhdr.Length) {
 					err = errUnexpectedPacket
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 						continue rxloop
 					}
@@ -246,7 +247,7 @@ rxloop:
 					var tlv csptp.ResponseTLV
 					err := csptp.DecodeResponseTLV(&tlv, tlvbuf)
 					if err != nil {
-						if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+						if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 							log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet payload", slog.Any("error", err))
 							continue rxloop
 						}
@@ -259,7 +260,7 @@ rxloop:
 						tlv.OrganizationSubType[1] != csptp.OrganizationSubTypeResponse1 ||
 						tlv.OrganizationSubType[2] != csptp.OrganizationSubTypeResponse2 {
 						err = errUnexpectedPacket
-						if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+						if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 							log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 							continue rxloop
 						}
@@ -271,7 +272,7 @@ rxloop:
 			}
 			if len(tlvbuf) != 0 {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 					continue
 				}
@@ -279,7 +280,7 @@ rxloop:
 			}
 			if !resptlvOk {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					log.LogAttrs(ctx, slog.LevelInfo, "received unexpected message")
 					continue
 				}
@@ -302,15 +303,22 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 	if !ok {
 		panic(errUnexpectedAddrType)
 	}
+	iface, index := udp.SplitZone(localAddr.Host.Zone)
+	if c.tsclk == nil {
+		c.tsclk, err = udp.NewTimestampingClock(iface, index)
+		if err != nil {
+			return time.Time{}, 0, err
+		}
+	}
 	deadline, deadlineSet := ctx.Deadline()
 	econn, err := openCSPTPConn(ctx, c.Log, c.DSCP,
-		laddr, localAddr.Host.Zone, csptp.EventPortSCION, deadline, deadlineSet)
+		laddr, iface, index, csptp.EventPortSCION, deadline, deadlineSet)
 	if err != nil {
 		return time.Time{}, 0, err
 	}
 	defer func() { _ = econn.Close() }()
 	gconn, err := openCSPTPConn(ctx, c.Log, c.DSCP,
-		laddr, localAddr.Host.Zone, csptp.GeneralPortSCION, deadline, deadlineSet)
+		laddr, iface, index, csptp.GeneralPortSCION, deadline, deadlineSet)
 	if err != nil {
 		return time.Time{}, 0, err
 	}
@@ -329,13 +337,13 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 			nextHop.Port())
 	}
 
-	var cTxTime0, cTxTime1 time.Time
+	epoch := c.tsclk.Epoch()
 
 	buf := make([]byte, scion.MTU)
 	var n int
 
 	reference := remoteAddr.IA.String() + "," + remoteAddr.Host.String()
-	pathFingerprint := snet.Fingerprint(pathInterfaces(path)).String()
+	pathFingerprint := PathFingerprint(path)
 
 	reqmsg := csptpSyncRequest(c.sequenceID)
 
@@ -410,8 +418,9 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 		return time.Time{}, 0, errWrite
 	}
 	cTxTime0, id, err := udp.ReadTXTimestamp(econn, 0)
+	txtsOK := err == nil && id == 0
 	if err != nil || id != 0 {
-		cTxTime0 = timebase.Now()
+		cTxTime0 = c.tsclk.Now()
 		c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp", slog.Any("error", err))
 	}
 
@@ -487,22 +496,20 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 	if n != len(buffer.Bytes()) {
 		return time.Time{}, 0, errWrite
 	}
-	cTxTime1, id, err = udp.ReadTXTimestamp(gconn, 0)
+	_, id, err = udp.ReadTXTimestamp(gconn, 0)
 	if err != nil || id != 0 {
-		cTxTime1 = timebase.Now()
 		c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp", slog.Any("error", err))
 	}
-	_ = cTxTime1
 
 	var replies csptpReplies
 	rxerrch := make(chan error, 2)
 	go func() {
-		rxerrch <- readCSPTPReplySCION(ctx, c.Log,
+		rxerrch <- readCSPTPReplySCION(ctx, c.Log, c.tsclk,
 			econn, localAddr, remoteAddr, deadline, deadlineSet,
 			csptp.MessageTypeSync, c.sequenceID, &replies)
 	}()
 	go func() {
-		rxerrch <- readCSPTPReplySCION(ctx, c.Log,
+		rxerrch <- readCSPTPReplySCION(ctx, c.Log, c.tsclk,
 			gconn, localAddr, remoteAddr, deadline, deadlineSet,
 			csptp.MessageTypeFollowUp, c.sequenceID, &replies)
 	}()
@@ -517,7 +524,7 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 	syncReply := replies.sync
 	followUpReply := replies.followUp
 	replies.mu.Unlock()
-	if !syncReply.ok || !followUpReply.ok {
+	if !syncReply.msgOK || !followUpReply.msgOK {
 		return time.Time{}, 0, errUnexpectedPacket
 	}
 
@@ -534,6 +541,11 @@ func (c *CSPTPClientSCION) MeasureClockOffset(ctx context.Context, localAddr, re
 		slog.Any("respmsg1", &respmsg1),
 		slog.Any("resptlv", &resptlv),
 	)
+
+	if udp.HardwareTimestamping(iface) && (!txtsOK || !syncReply.rxtOK) ||
+		c.tsclk.Epoch() != epoch {
+		return time.Time{}, 0, errUnusableTimestamps
+	}
 
 	t0 := cTxTime0
 	t1 := csptp.TimeFromTimestamp(resptlv.RequestIngressTimestamp)

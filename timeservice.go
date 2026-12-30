@@ -4,12 +4,15 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -35,8 +38,6 @@ import (
 	"example.com/scion-time/core/client"
 	"example.com/scion-time/core/server"
 	"example.com/scion-time/core/sync"
-	"example.com/scion-time/core/sync/adjustments"
-	"example.com/scion-time/core/timebase"
 
 	"example.com/scion-time/driver/clocks"
 	"example.com/scion-time/driver/mbg"
@@ -60,8 +61,6 @@ const (
 	dispatcherModeInternal = "internal"
 	authModeNTS            = "nts"
 	authModeSPAO           = "spao"
-	clockAlgoNtimed        = "ntimed"
-	clockAlgoPI            = "pi"
 
 	tlsCertReloadInterval = time.Minute * 10
 
@@ -69,39 +68,41 @@ const (
 )
 
 type svcConfig struct {
-	LocalAddr               string   `toml:"local_address,omitempty"`
-	LocalMetricsAddr        string   `toml:"local_metrics_address,omitempty"`
-	SCIONDaemonAddr         string   `toml:"scion_daemon_address,omitempty"`
-	SCIONEndhostAPIAddr     string   `toml:"scion_endhost_api_address,omitempty"`
-	SCIONTopoFile           string   `toml:"scion_topo_file,omitempty"`
-	SCIONCertsDir           string   `toml:"scion_certs_dir,omitempty"`
-	SCIONPersistTRCs        bool     `toml:"scion_persist_trcs,omitempty"`
-	SCIONDispatcherMode     string   `toml:"scion_dispatcher_mode,omitempty"`
-	SCIONPublicAddr         string   `toml:"scion_public_address,omitempty"`
-	MBGReferenceClocks      []string `toml:"mbg_reference_clocks,omitempty"`
-	PHCReferenceClocks      []string `toml:"phc_reference_clocks,omitempty"`
-	SHMReferenceClocks      []string `toml:"shm_reference_clocks,omitempty"`
-	NTPReferenceClocks      []string `toml:"ntp_reference_clocks,omitempty"`
-	SCIONPeers              []string `toml:"scion_peer_clocks,omitempty"`
-	NTSKECertFile           string   `toml:"ntske_cert_file,omitempty"`
-	NTSKEKeyFile            string   `toml:"ntske_key_file,omitempty"`
-	NTSKEServerName         string   `toml:"ntske_server_name,omitempty"`
-	AuthModes               []string `toml:"auth_modes,omitempty"`
-	NTSKEInsecureSkipVerify bool     `toml:"ntske_insecure_skip_verify,omitempty"`
-	DSCP                    uint8    `toml:"dscp,omitempty"` // must be in range [0, 63]
-	FilterSize              int      `toml:"filter_size,omitempty"`
-	FilterPick              int      `toml:"filter_pick,omitempty"`
-	PIControllerKP          float64  `toml:"pi_controller_kp,omitempty"`
-	PIControllerKI          float64  `toml:"pi_controller_ki,omitempty"`
-	SyncClock               string   `toml:"sync_clock,omitempty"`
-	ClockDrift              float64  `toml:"clock_drift,omitempty"`
-	ReferenceClockImpact    float64  `toml:"reference_clock_impact,omitempty"`
-	PeerClockImpact         float64  `toml:"peer_clock_impact,omitempty"`
-	PeerClockCutoff         float64  `toml:"peer_clock_cutoff,omitempty"`
-	SyncTimeout             float64  `toml:"sync_timeout,omitempty"`
-	SyncInterval            float64  `toml:"sync_interval,omitempty"`
-	PHCSync                 string   `toml:"phc_sync,omitempty"`
-	NTLCTSOff               string   `toml:"ntl_ctsoff,omitempty"`
+	LocalAddr               string            `toml:"local_address,omitempty"`
+	LocalMetricsAddr        string            `toml:"local_metrics_address,omitempty"`
+	SCIONDaemonAddr         string            `toml:"scion_daemon_address,omitempty"`
+	SCIONEndhostAPIAddr     string            `toml:"scion_endhost_api_address,omitempty"`
+	SCIONTopoFile           string            `toml:"scion_topo_file,omitempty"`
+	SCIONCertsDir           string            `toml:"scion_certs_dir,omitempty"`
+	SCIONPersistTRCs        bool              `toml:"scion_persist_trcs,omitempty"`
+	SCIONDispatcherMode     string            `toml:"scion_dispatcher_mode,omitempty"`
+	SCIONPublicAddr         string            `toml:"scion_public_address,omitempty"`
+	SCIONPaths              []string          `toml:"scion_paths,omitempty"`
+	MBGReferenceClocks      []string          `toml:"mbg_reference_clocks,omitempty"`
+	PHCReferenceClocks      []string          `toml:"phc_reference_clocks,omitempty"`
+	SHMReferenceClocks      []string          `toml:"shm_reference_clocks,omitempty"`
+	NTPReferenceClocks      []string          `toml:"ntp_reference_clocks,omitempty"`
+	SCIONPeers              []string          `toml:"scion_peer_clocks,omitempty"`
+	NTSKECertFile           string            `toml:"ntske_cert_file,omitempty"`
+	NTSKEKeyFile            string            `toml:"ntske_key_file,omitempty"`
+	NTSKEServerName         string            `toml:"ntske_server_name,omitempty"`
+	AuthModes               []string          `toml:"auth_modes,omitempty"`
+	NTSKEInsecureSkipVerify bool              `toml:"ntske_insecure_skip_verify,omitempty"`
+	DSCP                    uint8             `toml:"dscp,omitempty"` // must be in range [0, 63]
+	FilterSize              int               `toml:"filter_size,omitempty"`
+	FilterMaxRTDExcess      float64           `toml:"filter_max_rtd_excess,omitempty"`
+	PIControllerKP          float64           `toml:"pi_controller_kp,omitempty"`
+	PIControllerKI          float64           `toml:"pi_controller_ki,omitempty"`
+	SyncClock               string            `toml:"sync_clock,omitempty"`
+	TimestampingClocks      map[string]string `toml:"timestamping_clocks,omitempty"`
+	ClockDrift              float64           `toml:"clock_drift,omitempty"`
+	ReferenceClockImpact    float64           `toml:"reference_clock_impact,omitempty"`
+	PeerClockImpact         float64           `toml:"peer_clock_impact,omitempty"`
+	PeerClockCutoff         float64           `toml:"peer_clock_cutoff,omitempty"`
+	SyncTimeout             float64           `toml:"sync_timeout,omitempty"`
+	SyncInterval            float64           `toml:"sync_interval,omitempty"`
+	PHCSync                 string            `toml:"phc_sync,omitempty"`
+	NTLCTSOff               string            `toml:"ntl_ctsoff,omitempty"`
 }
 
 type ntpReferenceClockIP struct {
@@ -109,6 +110,7 @@ type ntpReferenceClockIP struct {
 	ntpc       *client.IPClient
 	localAddr  *net.UDPAddr
 	remoteAddr *net.UDPAddr
+	offset     time.Duration
 }
 
 type ntpReferenceClockSCION struct {
@@ -116,8 +118,10 @@ type ntpReferenceClockSCION struct {
 	ntpcs      [scionRefClockNumClient]*client.SCIONClient
 	localAddr  udp.UDPAddr
 	remoteAddr udp.UDPAddr
+	offset     time.Duration
 	publicIP   net.IP
 	pather     *scion.Pather
+	paths      []string
 }
 
 type tlsCertCache struct {
@@ -225,19 +229,22 @@ func configureIPClientNTS(c *client.IPClient, ntskeServer string, ntskeInsecureS
 	c.Auth.NTSKEFetcher.Log = log
 }
 
-func newNTPReferenceClockIP(log *slog.Logger, localAddr, remoteAddr *net.UDPAddr, dscp uint8,
-	filterSize, filterPick int, authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockIP {
+func newNTPReferenceClockIP(
+	log *slog.Logger, localAddr, remoteAddr *net.UDPAddr, offset time.Duration, dscp uint8,
+	filterSize, filterPicks int, filterMaxRTDExcess time.Duration,
+	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockIP {
 	c := &ntpReferenceClockIP{
 		log:        log,
 		localAddr:  localAddr,
 		remoteAddr: remoteAddr,
+		offset:     offset,
 	}
 	c.ntpc = &client.IPClient{
 		Log:             log,
 		DSCP:            dscp,
 		InterleavedMode: true,
 	}
-	c.ntpc.Filter = client.NewNtimedFilter(log, filterSize, filterPick)
+	c.ntpc.Filter = client.NewFilter(log, filterSize, filterPicks, filterMaxRTDExcess)
 	if slices.Contains(authModes, authModeNTS) {
 		configureIPClientNTS(c.ntpc, ntskeServer, ntskeInsecureSkipVerify, log)
 	}
@@ -245,8 +252,8 @@ func newNTPReferenceClockIP(log *slog.Logger, localAddr, remoteAddr *net.UDPAddr
 }
 
 func (c *ntpReferenceClockIP) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
-	return client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr)
+	time.Duration, error) {
+	return client.MeasureClockOffsetIP(ctx, c.log, c.ntpc, c.localAddr, c.remoteAddr, c.offset)
 }
 
 func configureSCIONClientNTS(c *client.SCIONClient, ntskeServer string, ntskeInsecureSkipVerify bool,
@@ -273,13 +280,16 @@ func configureSCIONClientNTS(c *client.SCIONClient, ntskeServer string, ntskeIns
 	c.Auth.NTSKEFetcher.QUIC.ControlPlaneConnector = cpc
 }
 
-func newNTPReferenceClockSCION(log *slog.Logger, cpc scion.ControlPlaneConnector,
-	localAddr, remoteAddr udp.UDPAddr, publicIP net.IP, dscp uint8,
-	filterSize, filterPick int, authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockSCION {
+func newNTPReferenceClockSCION(
+	log *slog.Logger, cpc scion.ControlPlaneConnector,
+	localAddr, remoteAddr udp.UDPAddr, offset time.Duration, publicIP net.IP, dscp uint8,
+	filterSize, filterPicks int, filterMaxRTDExcess time.Duration,
+	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool) *ntpReferenceClockSCION {
 	c := &ntpReferenceClockSCION{
 		log:        log,
 		localAddr:  localAddr,
 		remoteAddr: remoteAddr,
+		offset:     offset,
 		publicIP:   publicIP,
 	}
 	for i := range len(c.ntpcs) {
@@ -288,7 +298,7 @@ func newNTPReferenceClockSCION(log *slog.Logger, cpc scion.ControlPlaneConnector
 			DSCP:            dscp,
 			InterleavedMode: true,
 		}
-		c.ntpcs[i].Filter = client.NewNtimedFilter(log, filterSize, filterPick)
+		c.ntpcs[i].Filter = client.NewFilter(log, filterSize, filterPicks, filterMaxRTDExcess)
 		if slices.Contains(authModes, authModeNTS) {
 			configureSCIONClientNTS(c.ntpcs[i], ntskeServer, ntskeInsecureSkipVerify,
 				cpc, localAddr, remoteAddr, publicIP, log)
@@ -298,7 +308,7 @@ func newNTPReferenceClockSCION(log *slog.Logger, cpc scion.ControlPlaneConnector
 }
 
 func (c *ntpReferenceClockSCION) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	var ps []snet.Path
 	if c.remoteAddr.IA == c.localAddr.IA {
 		ps = []snet.Path{path.Path{
@@ -309,9 +319,16 @@ func (c *ntpReferenceClockSCION) MeasureClockOffset(ctx context.Context) (
 		}}
 	} else {
 		ps = c.pather.Paths(c.remoteAddr.IA)
+		if len(c.paths) != 0 {
+			if psps := client.PreselectedPaths(ps, c.paths); len(psps) != 0 {
+				ps = psps
+			} else {
+				c.log.LogAttrs(ctx, slog.LevelWarn, "no preselected path available, using all paths")
+			}
+		}
 	}
 	return client.MeasureClockOffsetSCION(
-		ctx, c.log, c.ntpcs[:], c.localAddr, c.remoteAddr, c.publicIP, ps)
+		ctx, c.log, c.ntpcs[:], c.localAddr, c.remoteAddr, c.publicIP, ps, c.offset)
 }
 
 func loadConfig(configFile string) svcConfig {
@@ -324,6 +341,7 @@ func loadConfig(configFile string) svcConfig {
 	if err != nil {
 		logbase.Fatal(slog.Default(), "failed to decode configuration", slog.Any("error", err))
 	}
+	udp.SetTimestampingClocks(cfg.TimestampingClocks)
 	return cfg
 }
 
@@ -371,15 +389,25 @@ func dscp(cfg svcConfig) uint8 {
 	return cfg.DSCP
 }
 
-func filterConfig(cfg svcConfig) (size, pick int) {
-	size, pick = cfg.FilterSize, cfg.FilterPick
+func filterConfig(cfg svcConfig) (size, picks int, maxRTDExcess time.Duration) {
+	const (
+		defaultFilterSize         = 64
+		defaultFilterMaxRTDExcess = 1 * time.Millisecond
+	)
+
+	size = cfg.FilterSize
 	if size == 0 {
-		size = 1
+		size = defaultFilterSize
 	}
-	if pick == 0 {
-		pick = 1
+	// The PI controller corrects a share KP of the clock offset per round. Using
+	// an offset for up to 0.02/KP rounds does not affect its stability.
+	kp, _ := piControllerConfig(cfg)
+	picks = max(1, int(0.02/kp))
+	maxRTDExcess = timemath.Duration(cfg.FilterMaxRTDExcess)
+	if maxRTDExcess == 0 {
+		maxRTDExcess = defaultFilterMaxRTDExcess
 	}
-	if size < 1 || pick < 1 || pick > size {
+	if size < 1 || maxRTDExcess <= 0 {
 		logbase.Fatal(slog.Default(), "invalid filter configuration specified in config")
 	}
 	return
@@ -395,16 +423,97 @@ func clockDrift(cfg svcConfig) time.Duration {
 func piControllerConfig(cfg svcConfig) (kp, ki float64) {
 	kp, ki = cfg.PIControllerKP, cfg.PIControllerKI
 	if kp == 0 {
-		kp = adjustments.PIControllerDefaultPRatio
+		kp = sync.PIControllerDefaultPRatio
 	}
 	if ki == 0 {
-		ki = adjustments.PIControllerDefaultIRatio
+		ki = sync.PIControllerDefaultIRatio
 	}
-	if kp < adjustments.PIControllerMinPRatio || kp > adjustments.PIControllerMaxPRatio ||
-		ki < adjustments.PIControllerMinIRatio || ki > adjustments.PIControllerMaxIRatio {
+	if kp < sync.PIControllerMinPRatio || kp > sync.PIControllerMaxPRatio ||
+		ki < sync.PIControllerMinIRatio || ki > sync.PIControllerMaxIRatio {
 		logbase.Fatal(slog.Default(), "invalid PI controller configuration specified in config")
 	}
 	return
+}
+
+// clockDevice returns the device path of a PTP hardware clock with symbolic
+// links resolved, or "" for CLOCK_REALTIME.
+func clockDevice(dev string) string {
+	if dev == "" || dev == "CLOCK_REALTIME" {
+		return ""
+	}
+	if p, err := filepath.EvalSymlinks(dev); err == nil {
+		return p
+	}
+	return dev
+}
+
+func checkClocks(log *slog.Logger, cfg svcConfig, localAddr *snet.UDPAddr, server bool) {
+	netRefClks := len(cfg.NTPReferenceClocks) != 0 || len(cfg.SCIONPeers) != 0
+	localRefClks := len(cfg.MBGReferenceClocks) != 0 || len(cfg.PHCReferenceClocks) != 0 ||
+		len(cfg.SHMReferenceClocks) != 0
+	if !netRefClks && !localRefClks {
+		// nothing to synchronize to
+		return
+	}
+	iface, index := udp.SplitZone(localAddr.Host.Zone)
+	tsclk, err := udp.NewTimestampingClock(iface, index)
+	if err != nil {
+		logbase.Fatal(log, "failed to open timestamping clock",
+			slog.String("iface", iface), slog.Any("error", err))
+	}
+	var phcRefDevs []string
+	for _, c := range cfg.PHCReferenceClocks {
+		dev, _, _ := strings.Cut(c, ",")
+		phcRefDevs = append(phcRefDevs, clockDevice(dev))
+	}
+	syncDev, tsDev := clockDevice(cfg.SyncClock), clockDevice(tsclk.Device())
+	err = validateClocks(syncDev, tsDev, cfg.PHCSync, phcRefDevs,
+		netRefClks, localRefClks, server, syncConfig(cfg).SyncInterval)
+	if err != nil {
+		logbase.Fatal(log, "invalid clock configuration",
+			slog.String("sync_clock", cmp.Or(syncDev, "CLOCK_REALTIME")),
+			slog.String("timestamping_clock", cmp.Or(tsDev, "CLOCK_REALTIME")),
+			slog.String("phc_sync", cfg.PHCSync),
+			slog.Any("error", err))
+	}
+}
+
+func validateClocks(syncDev, tsDev, phcSync string, phcRefDevs []string,
+	netRefClks, localRefClks, server bool, syncInterval time.Duration) error {
+	follower, inLoop := syncDev, false
+	if t := strings.Split(phcSync, ","); len(t) == 5 { // checked by service.StartPHCSync
+		src, dst := clockDevice(t[0]), clockDevice(t[1])
+		if dst == syncDev {
+			return errors.New("synchronized clock is steered by PHC sync")
+		}
+		if slices.Contains(phcRefDevs, dst) {
+			return errors.New("PHC reference clock is steered by PHC sync")
+		}
+		offset, _ := strconv.Atoi(t[2])
+		pollExp, _ := strconv.Atoi(t[3])
+		stepThreshold, _ := strconv.Atoi(t[4])
+		if src == syncDev && offset == 0 && stepThreshold > 0 {
+			follower = dst
+			inLoop = math.Ldexp(1, pollExp) <= syncInterval.Seconds()
+		}
+	}
+	if slices.Contains(phcRefDevs, syncDev) {
+		return errors.New("PHC reference clock is the synchronized clock")
+	}
+	if netRefClks && tsDev != syncDev {
+		return errors.New("NTP reference clocks and peers require sync_clock to be the timestamping clock")
+	}
+	if localRefClks && syncDev != "" && !(netRefClks && follower == "" && inLoop) {
+		if netRefClks {
+			return errors.New("local reference clocks require phc_sync from sync_clock to CLOCK_REALTIME " +
+				"without offset, with steps, and at least once per sync interval")
+		}
+		return errors.New("local reference clocks require sync_clock to be CLOCK_REALTIME")
+	}
+	if server && tsDev != syncDev && tsDev != follower {
+		return errors.New("timestamping clock requires phc_sync from sync_clock without offset and with steps")
+	}
+	return nil
 }
 
 func syncConfig(cfg svcConfig) sync.Config {
@@ -417,6 +526,7 @@ func syncConfig(cfg svcConfig) sync.Config {
 	)
 
 	syncCfg := sync.Config{
+		ClockDrift:           clockDrift(cfg),
 		ReferenceClockImpact: cfg.ReferenceClockImpact,
 		PeerClockImpact:      cfg.PeerClockImpact,
 		PeerClockCutoff:      timemath.Duration(cfg.PeerClockCutoff),
@@ -510,7 +620,7 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 	publicIP := scionPublicIP(cfg.SCIONPublicAddr)
 
 	dscp := dscp(cfg)
-	filterSize, filterPick := filterConfig(cfg)
+	filterSize, filterPicks, filterMaxRTDExcess := filterConfig(cfg)
 	ipLocalAddr := &net.UDPAddr{
 		IP:   localAddr.Host.IP,
 		Port: 0,
@@ -559,6 +669,12 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 
 	var dstIAs []addr.IA
 	for _, s := range cfg.NTPReferenceClocks {
+		var offset time.Duration
+		if i := strings.LastIndexByte(s, ','); i >= 0 {
+			if o, err := strconv.Atoi(s[i+1:]); err == nil {
+				s, offset = s[:i], time.Duration(o)*time.Second
+			}
+		}
 		remoteAddr, err := snet.ParseUDPAddr(s)
 		if err != nil {
 			logbase.Fatal(slog.Default(), "failed to parse reference clock address",
@@ -568,15 +684,15 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 		if !remoteAddr.IA.IsZero() {
 			refClocks = append(refClocks, newNTPReferenceClockSCION(log,
 				controlPlaneConnectorFromConfig(cfg),
-				udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), publicIP,
-				dscp, filterSize, filterPick,
+				udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), offset,
+				publicIP, dscp, filterSize, filterPicks, filterMaxRTDExcess,
 				cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 			))
 			dstIAs = append(dstIAs, remoteAddr.IA)
 		} else {
 			refClocks = append(refClocks, newNTPReferenceClockIP(log,
-				ipLocalAddr, remoteAddr.Host,
-				dscp, filterSize, filterPick,
+				ipLocalAddr, remoteAddr.Host, offset,
+				dscp, filterSize, filterPicks, filterMaxRTDExcess,
 				cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 			))
 		}
@@ -593,14 +709,14 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 		ntskeServer := ntskeServerFromRemoteAddr(s)
 		peerClocks = append(peerClocks, newNTPReferenceClockSCION(log,
 			controlPlaneConnectorFromConfig(cfg),
-			udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr), publicIP,
-			dscp, filterSize, filterPick,
+			udp.UDPAddrFromSnet(scionLocalAddr), udp.UDPAddrFromSnet(remoteAddr),
+			0 /* offset */, publicIP, dscp, filterSize, filterPicks, filterMaxRTDExcess,
 			cfg.AuthModes, ntskeServer, cfg.NTSKEInsecureSkipVerify,
 		))
 		dstIAs = append(dstIAs, remoteAddr.IA)
 	}
 
-	if cfg.SCIONDaemonAddr != "" || cfg.SCIONTopoFile != "" {
+	if cfg.SCIONDaemonAddr != "" || cfg.SCIONEndhostAPIAddr != "" || cfg.SCIONTopoFile != "" {
 		ctx := context.Background()
 		pather, err := scion.StartPather(ctx, log,
 			controlPlaneConnectorFromConfig(cfg), dstIAs)
@@ -612,6 +728,7 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 			scionclk, ok := c.(*ntpReferenceClockSCION)
 			if ok {
 				scionclk.pather = pather
+				scionclk.paths = cfg.SCIONPaths
 				if slices.Contains(cfg.AuthModes, authModeSPAO) {
 					for i := range len(scionclk.ntpcs) {
 						scionclk.ntpcs[i].Auth.Enabled = true
@@ -645,12 +762,10 @@ func runServer(configFile string) {
 
 	cfg := loadConfig(configFile)
 	localAddr := localAddress(cfg)
+	checkClocks(log, cfg, localAddr, true /* server */)
 
 	localAddr.Host.Port = 0
 	refClocks, peerClocks := createClocks(cfg, localAddr, log)
-
-	lclk := clocks.NewSystemClock(log, clockDrift(cfg))
-	timebase.RegisterClock(lclk)
 
 	dscp := dscp(cfg)
 	tlsConfig := tlsConfig(cfg)
@@ -668,17 +783,17 @@ func runServer(configFile string) {
 	syncCfg := syncConfig(cfg)
 	kp, ki := piControllerConfig(cfg)
 
-	adj := &adjustments.PIController{
-		Clock:         cfg.SyncClock,
+	adj := &sync.PIController{
+		Clock:         clocks.NewAdjustableClock(log, cfg.SyncClock),
 		KP:            kp,
 		KI:            ki,
-		StepThreshold: adjustments.PIControllerDefaultStepThreshold,
+		StepThreshold: sync.PIControllerDefaultStepThreshold,
 	}
 
-	go sync.Run(log, syncCfg, lclk, adj, refClocks, peerClocks)
+	go sync.Run(log, syncCfg, adj, refClocks, peerClocks)
 
 	service.StartPHCSync(log, cfg.PHCSync)
-	service.StartNTLCTSOff(log, cfg.NTLCTSOff)
+	service.StartNTLCTSOff(log, cfg.NTLCTSOff, nil)
 
 	runMonitor(cfg)
 }
@@ -689,15 +804,13 @@ func runClient(configFile string) {
 
 	cfg := loadConfig(configFile)
 	localAddr := localAddress(cfg)
+	checkClocks(log, cfg, localAddr, false /* server */)
 
 	refClocks, peerClocks := createClocks(cfg, localAddr, log)
 
 	if len(peerClocks) != 0 {
 		logbase.Fatal(slog.Default(), "unexpected configuration", slog.Int("number of peers", len(peerClocks)))
 	}
-
-	lclk := clocks.NewSystemClock(log, clockDrift(cfg))
-	timebase.RegisterClock(lclk)
 
 	scionClocksAvailable := false
 	for _, c := range refClocks {
@@ -713,19 +826,20 @@ func runClient(configFile string) {
 	}
 
 	syncCfg := syncConfig(cfg)
+	syncCfg.StepOnlyAtStart = true
 	kp, ki := piControllerConfig(cfg)
 
-	adj := &adjustments.PIController{
-		Clock:         cfg.SyncClock,
+	adj := &sync.PIController{
+		Clock:         clocks.NewAdjustableClock(log, cfg.SyncClock),
 		KP:            kp,
 		KI:            ki,
-		StepThreshold: adjustments.PIControllerDefaultStepThreshold,
+		StepThreshold: sync.PIControllerDefaultStepThreshold,
 	}
 
-	go sync.Run(log, syncCfg, lclk, adj, refClocks, peerClocks)
+	go sync.Run(log, syncCfg, adj, refClocks, peerClocks)
 
 	service.StartPHCSync(log, cfg.PHCSync)
-	service.StartNTLCTSOff(log, cfg.NTLCTSOff)
+	service.StartNTLCTSOff(log, cfg.NTLCTSOff, nil)
 
 	runMonitor(cfg)
 }
@@ -733,9 +847,6 @@ func runClient(configFile string) {
 func runToolIP(localAddr, remoteAddr *snet.UDPAddr, dscp uint8,
 	authModes []string, ntskeServer string, ntskeInsecureSkipVerify, periodic bool) {
 	log := slog.Default()
-
-	lclk := clocks.NewSystemClock(log, clocks.UnknownDrift)
-	timebase.RegisterClock(lclk)
 
 	laddr := localAddr.Host
 	raddr := remoteAddr.Host
@@ -750,18 +861,18 @@ func runToolIP(localAddr, remoteAddr *snet.UDPAddr, dscp uint8,
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		ts, off, err := client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr)
+		off, err := client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr, 0 /* offset */)
 		if err != nil {
 			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
 				slog.Any("remote", raddr), slog.Any("error", err))
 		} else {
-			fmt.Printf("%s,%+.9f,%t\n", ts.UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
+			fmt.Printf("%s,%+.9f,%t\n", time.Now().UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
 		}
 		cancel()
 		if !periodic {
 			break
 		}
-		lclk.Sleep(8 * time.Second)
+		time.Sleep(8 * time.Second)
 	}
 }
 
@@ -770,9 +881,6 @@ func runToolSCION(daemonAddr, apiAddr, topoFile, certsDir, dispatcherMode string
 	authModes []string, ntskeServer string, ntskeInsecureSkipVerify bool, periodic bool) {
 	ctx := context.Background()
 	log := slog.Default()
-
-	lclk := clocks.NewSystemClock(log, clocks.UnknownDrift)
-	timebase.RegisterClock(lclk)
 
 	if dispatcherMode == dispatcherModeInternal {
 		server.StartSCIONDispatcher(ctx, log, snet.CopyUDPAddr(localAddr.Host))
@@ -815,19 +923,19 @@ func runToolSCION(daemonAddr, apiAddr, topoFile, certsDir, dispatcherMode string
 
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		ts, off, err := client.MeasureClockOffsetSCION(ctx, log,
-			[]*client.SCIONClient{c}, laddr, raddr, publicIP, ps)
+		off, err := client.MeasureClockOffsetSCION(ctx, log,
+			[]*client.SCIONClient{c}, laddr, raddr, publicIP, ps, 0 /* offset */)
 		if err != nil {
 			log.LogAttrs(ctx, slog.LevelInfo, "failed to measure clock offset",
 				slog.Any("remote", raddr), slog.Any("error", err))
 		} else {
-			fmt.Printf("%s,%+.9f,%t\n", ts.UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
+			fmt.Printf("%s,%+.9f,%t\n", time.Now().UTC().Format(time.RFC3339), off.Seconds(), c.InInterleavedMode())
 		}
 		cancel()
 		if !periodic {
 			break
 		}
-		lclk.Sleep(1 * time.Second)
+		time.Sleep(1 * time.Second)
 	}
 }
 
@@ -835,9 +943,6 @@ func runPing(daemonAddr, apiAddr, topoFile, certsDir, dispatcherMode string,
 	localAddr, remoteAddr *snet.UDPAddr) {
 	ctx := context.Background()
 	log := slog.Default()
-
-	lclk := clocks.NewSystemClock(log, clocks.UnknownDrift)
-	timebase.RegisterClock(lclk)
 
 	if remoteAddr.IA.IsZero() {
 		logbase.Fatal(slog.Default(), "ping subcommand only supports SCION addresses")

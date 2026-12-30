@@ -67,7 +67,7 @@ func NewReferenceClock(log *slog.Logger, dev string) *ReferenceClock {
 }
 
 func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
-	time.Time, time.Duration, error) {
+	time.Duration, error) {
 	fd, err := unix.Open(c.dev, unix.O_RDWR, 0)
 	if err != nil {
 		c.log.LogAttrs(ctx, slog.LevelError,
@@ -75,7 +75,7 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.String("dev", c.dev),
 			slog.Any("error", err),
 		)
-		return time.Time{}, 0, err
+		return 0, err
 	}
 	defer func() {
 		err = unix.Close(fd)
@@ -111,7 +111,7 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.String("dev", c.dev),
 			slog.Uint64("errno", uint64(errno)),
 		)
-		return time.Time{}, 0, errno
+		return 0, errno
 	}
 
 	// mbg_get_default_cycles_frequency_from_dev functionality:
@@ -132,7 +132,7 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.String("dev", c.dev),
 			slog.Uint64("errno", uint64(errno)),
 		)
-		return time.Time{}, 0, errno
+		return 0, errno
 	}
 
 	cycleFrequency := binary.LittleEndian.Uint64(cycleFrequencyData[0:])
@@ -155,7 +155,7 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 			slog.String("dev", c.dev),
 			slog.Uint64("errno", uint64(errno)),
 		)
-		return time.Time{}, 0, errno
+		return 0, errno
 	}
 
 	// PCPS_HR_TIME_CYCLES
@@ -194,5 +194,5 @@ func (c *ReferenceClock) MeasureClockOffset(ctx context.Context) (
 		slog.Duration("offset", offset),
 	)
 
-	return sysTime, offset, nil
+	return offset, nil
 }

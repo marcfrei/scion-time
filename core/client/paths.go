@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sync"
 
 	"github.com/scionproto/scion/pkg/snet"
@@ -65,7 +66,7 @@ func pathIsEmpty(p snet.Path) bool {
 	}
 }
 
-func pathInterfaces(p snet.Path) []snet.PathInterface {
+func PathInterfaces(p snet.Path) []snet.PathInterface {
 	if p == nil {
 		return nil
 	}
@@ -83,6 +84,22 @@ func pathInterfaces(p snet.Path) []snet.PathInterface {
 		return md.Interfaces
 	}
 	return nil
+}
+
+func PathFingerprint(p snet.Path) string {
+	return snet.Fingerprint(PathInterfaces(p)).String()
+}
+
+// PreselectedPaths returns the paths of ps whose fingerprints are listed in
+// fps, the preselection (e.g. by a path scan) that SelectPaths chooses from.
+func PreselectedPaths(ps []snet.Path, fps []string) []snet.Path {
+	var psps []snet.Path
+	for _, p := range ps {
+		if slices.Contains(fps, PathFingerprint(p)) {
+			psps = append(psps, p)
+		}
+	}
+	return psps
 }
 
 func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
@@ -115,7 +132,7 @@ func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
 		if p == nil {
 			continue
 		}
-		ifaces := pathInterfaces(p)
+		ifaces := PathInterfaces(p)
 		pathLen := len(ifaces)
 		if pathLen < 2 && (!pathIsEmpty(p) || numPaths != 1) {
 			panic(fmt.Sprintf("unexpected path (type=%T, ifaces=%d)", p, pathLen))
@@ -133,7 +150,7 @@ func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
 		tieCount := 0
 
 		for i, p := range candidates {
-			ifaces := pathInterfaces(p)
+			ifaces := PathInterfaces(p)
 			pathLen := len(ifaces)
 			if pathLen < 2 && (!pathIsEmpty(p) || numPaths != 1) {
 				panic(fmt.Sprintf("unexpected path (type=%T, ifaces=%d)", p, pathLen))
@@ -185,7 +202,7 @@ func SelectPaths(ps []snet.Path, k int, preselected ...snet.Path) []snet.Path {
 		}
 
 		p := candidates[selIdx]
-		for _, iface := range pathInterfaces(p) {
+		for _, iface := range PathInterfaces(p) {
 			coveredIfaces[iface]++
 		}
 		selected = append(selected, p)

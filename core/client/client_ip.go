@@ -2,18 +2,17 @@ package client
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"example.com/scion-time/base/metrics"
-
-	"example.com/scion-time/core/measurements"
-	"example.com/scion-time/core/timebase"
 
 	"example.com/scion-time/net/ntp"
 	"example.com/scion-time/net/nts"
@@ -29,14 +28,17 @@ type IPClient struct {
 		Enabled      bool
 		NTSKEFetcher ntske.Fetcher
 	}
-	Filter measurements.Filter
+	Filter *Filter
+	tsclk  *udp.TimestampingClock
 	prev   struct {
 		reference  string
 		timestamps struct {
-			cTx ntp.Time64
-			cRx ntp.Time64
-			sRx ntp.Time64
-			set bool
+			cTx   ntp.Time64
+			cRx   ntp.Time64
+			sRx   ntp.Time64
+			epoch uint64
+			at    time.Time
+			set   bool
 		}
 		interleaved bool
 	}
@@ -93,8 +95,8 @@ func (c *IPClient) InInterleavedMode() bool {
 }
 
 func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetrics,
-	localAddr, remoteAddr *net.UDPAddr) (
-	timestamp time.Time, offset time.Duration, err error) {
+	localAddr, remoteAddr *net.UDPAddr, offset time.Duration) (
+	time.Duration, error) {
 	laddr, ok := netip.AddrFromSlice(localAddr.IP)
 	if !ok {
 		panic(errUnexpectedAddrType)
@@ -103,21 +105,33 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 	var lc net.ListenConfig
 	pconn, err := lc.ListenPacket(ctx, "udp", netip.AddrPortFrom(laddr, lport).String())
 	if err != nil {
-		return time.Time{}, 0, err
+		return 0, err
 	}
 	conn := pconn.(*net.UDPConn)
 	defer func() { _ = conn.Close() }()
 	deadline, deadlineSet := ctx.Deadline()
+	var burstEnd time.Time
 	if deadlineSet {
 		err = conn.SetDeadline(deadline)
 		if err != nil {
-			return time.Time{}, 0, err
+			return 0, err
+		}
+		// Stop collecting lucky packet samples after 80% of the time to the
+		// deadline, leaving room for the last exchange to complete.
+		burstEnd = time.Now().Add(time.Until(deadline) * 4 / 5)
+	}
+	iface, index := udp.SplitZone(localAddr.Zone)
+	if c.tsclk == nil {
+		c.tsclk, err = udp.NewTimestampingClock(iface, index)
+		if err != nil {
+			return 0, err
 		}
 	}
-	err = udp.EnableTimestamping(conn, localAddr.Zone, -1 /* index */)
+	err = udp.EnableTimestamping(conn, iface, index)
 	if err != nil {
 		c.Log.LogAttrs(ctx, slog.LevelError, "failed to enable timestamping", slog.Any("error", err))
 	}
+	hwts := udp.HardwareTimestamping(iface)
 	err = udp.SetDSCP(conn, c.DSCP)
 	if err != nil {
 		c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to set DSCP", slog.Any("error", err))
@@ -128,7 +142,7 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 		ntskeData, err = c.Auth.NTSKEFetcher.FetchData(ctx)
 		if err != nil {
 			c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to fetch key exchange data", slog.Any("error", err))
-			return time.Time{}, 0, err
+			return 0, err
 		}
 		remoteAddr.IP = net.ParseIP(ntskeData.Server)
 		remoteAddr.Port = int(ntskeData.Port)
@@ -149,17 +163,30 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 		c.prev.interleaved = false
 	}
 
+	if c.Filter != nil {
+		c.Filter.StartBurst()
+	}
+
+	burstDone := func() bool {
+		return !burstEnd.IsZero() && !time.Now().Before(burstEnd) ||
+			c.Auth.Enabled && !c.Auth.NTSKEFetcher.HasCookie()
+	}
+
 	var txid uint32
+	var lastRTT time.Duration
 	buf := make([]byte, ntp.PacketLen)
 	oob := make([]byte, udp.TimestampLen())
+exchanges:
 	for {
-		cTxTime0 := timebase.Now()
+		epoch := c.tsclk.Epoch()
+		cTxTime0 := c.tsclk.Now()
 		interleavedReq := false
 
 		ntpreq := ntp.Packet{}
 		ntpreq.SetVersion(ntp.VersionMax)
 		ntpreq.SetMode(ntp.ModeClient)
-		if c.InterleavedMode && c.prev.timestamps.set {
+		if c.InterleavedMode && c.prev.timestamps.set && c.prev.timestamps.epoch == epoch &&
+			time.Since(c.prev.timestamps.at) <= luckyPacketMaxAge {
 			interleavedReq = true
 			ntpreq.OriginTime = c.prev.timestamps.sRx
 			ntpreq.ReceiveTime = c.prev.timestamps.cRx
@@ -172,20 +199,29 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 		var requestID []byte
 		var ntsreq nts.Packet
 		if c.Auth.Enabled {
+			if ntskeData.Cookie == nil {
+				ntskeData, err = c.Auth.NTSKEFetcher.FetchData(ctx)
+				if err != nil {
+					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to fetch key exchange data", slog.Any("error", err))
+					return 0, err
+				}
+			}
 			ntsreq, requestID = nts.NewRequestPacket(ntskeData)
 			nts.EncodePacket(&buf, &ntsreq)
+			ntskeData.Cookie = nil
 		}
 
 		n, err := conn.WriteToUDPAddrPort(buf, remoteAddr.AddrPort())
 		if err != nil {
-			return time.Time{}, 0, err
+			return 0, err
 		}
 		if n != len(buf) {
-			return time.Time{}, 0, errWrite
+			return 0, errWrite
 		}
 		xtxid := txid
 		txid++
 		cTxTime1, id, err := udp.ReadTXTimestamp(conn, xtxid)
+		txtsOK := err == nil && id == xtxid
 		if err != nil {
 			cTxTime1 = cTxTime0
 			c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet tx timestamp",
@@ -201,6 +237,20 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 			mtrcs.reqsSentInterleaved.Inc()
 		}
 
+		// After a first response, time out single exchanges so that a lost
+		// packet does not stall sampling until the deadline.
+		readDeadline := deadline
+		if deadlineSet && lastRTT != 0 {
+			t := time.Now().Add(max(exchangeTimeoutMin, exchangeTimeoutRTTs*lastRTT))
+			if t.Before(deadline) {
+				readDeadline = t
+			}
+			err = conn.SetReadDeadline(readDeadline)
+			if err != nil {
+				return 0, err
+			}
+		}
+
 		const maxNumRetries = 1
 		numRetries := 0
 		for {
@@ -208,50 +258,70 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 			oob = oob[:cap(oob)]
 			n, oobn, flags, srcAddr, err := conn.ReadMsgUDPAddrPort(buf, oob)
 			if err != nil {
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					c.Log.LogAttrs(ctx, slog.LevelInfo, "exchange timed out",
+						slog.String("to", reference))
+					// A late response must not be paired with the next request's
+					// timestamps: continue in basic mode.
+					c.prev.timestamps.set = false
+					if !burstDone() {
+						continue exchanges
+					}
+					if c.Filter != nil {
+						off, ferr := c.Filter.Flush(c.tsclk.Epoch())
+						if ferr == nil {
+							return off, nil
+						}
+						if !errors.Is(ferr, ErrFilterPending) {
+							return 0, ferr
+						}
+					}
+					return 0, err
+				}
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Any("error", err))
 					numRetries++
 					continue
 				}
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			if flags != 0 {
 				err = errUnexpectedPacketFlags
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to read packet", slog.Int("flags", flags))
 					numRetries++
 					continue
 				}
-				return time.Time{}, 0, err
+				return 0, err
 			}
 			oob = oob[:oobn]
-			cRxTime, err := udp.TimestampFromOOBData(oob)
-			if err != nil {
-				cRxTime = timebase.Now()
-				c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", err))
+			cRxTime, rxtsErr := udp.TimestampFromOOBData(oob)
+			if rxtsErr != nil {
+				cRxTime = c.tsclk.Now()
+				c.Log.LogAttrs(ctx, slog.LevelError, "failed to read packet rx timestamp", slog.Any("error", rxtsErr))
 			}
 			buf = buf[:n]
 			mtrcs.pktsReceived.Inc()
 
 			if compareAddrs(srcAddr.Addr(), remoteAddr.AddrPort().Addr()) != 0 {
 				err = errUnexpectedPacketSource
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "received packet from unexpected source")
 					numRetries++
 					continue
 				}
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			var ntpresp ntp.Packet
 			err = ntp.DecodePacket(&ntpresp, buf)
 			if err != nil {
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to decode packet payload", slog.Any("error", err))
 					numRetries++
 					continue
 				}
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			authenticated := false
@@ -259,22 +329,22 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 			if c.Auth.Enabled {
 				err = nts.DecodePacket(&ntsresp, buf)
 				if err != nil {
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to decode NTS packet", slog.Any("error", err))
 						numRetries++
 						continue
 					}
-					return time.Time{}, 0, err
+					return 0, err
 				}
 
 				err = nts.ProcessResponse(buf, ntskeData.S2cKey, &c.Auth.NTSKEFetcher, &ntsresp, requestID)
 				if err != nil {
-					if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+					if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 						c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to process NTS packet", slog.Any("error", err))
 						numRetries++
 						continue
 					}
-					return time.Time{}, 0, err
+					return 0, err
 				}
 
 				authenticated = true
@@ -286,17 +356,17 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 				interleavedResp = true
 			} else if ntpresp.OriginTime != ntpreq.TransmitTime {
 				err = errUnexpectedPacket
-				if numRetries != maxNumRetries && deadlineSet && timebase.Now().Before(deadline) {
+				if numRetries != maxNumRetries && deadlineSet && time.Now().Before(deadline) {
 					c.Log.LogAttrs(ctx, slog.LevelInfo, "received packet with unexpected type or structure")
 					numRetries++
 					continue
 				}
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			err = ntp.ValidateResponseMetadata(&ntpresp)
 			if err != nil {
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			c.Log.LogAttrs(ctx, slog.LevelDebug, "received response",
@@ -305,6 +375,25 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 				slog.Bool("auth", authenticated),
 				slog.Any("data", ntp.PacketLogValuer{Pkt: &ntpresp}),
 			)
+
+			tsOK := (!hwts || txtsOK && rxtsErr == nil) && c.tsclk.Epoch() == epoch
+			sampleOK := tsOK
+			if interleavedResp {
+				sampleOK = c.prev.timestamps.epoch == c.tsclk.Epoch()
+			}
+			if !sampleOK {
+				c.prev.timestamps.set = false
+				if c.Filter != nil {
+					off, ferr := c.Filter.Flush(c.tsclk.Epoch())
+					if ferr == nil {
+						return off, nil
+					}
+					if !errors.Is(ferr, ErrFilterPending) {
+						return 0, ferr
+					}
+				}
+				return 0, errUnusableTimestamps
+			}
 
 			sRxTime := ntp.TimeFromTime64(ntpresp.ReceiveTime, cTxTime0)
 			sTxTime := ntp.TimeFromTime64(ntpresp.TransmitTime, cTxTime0)
@@ -321,10 +410,12 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 				t2 = sTxTime
 				t3 = cRxTime
 			}
+			// Convert server timestamps to the local time scale
+			t1, t2 = t1.Add(offset), t2.Add(offset)
 
 			err = ntp.ValidateResponseTimestamps(t0, t1, t2, t3)
 			if err != nil {
-				return time.Time{}, 0, err
+				return 0, err
 			}
 
 			off := ntp.ClockOffset(t0, t1, t2, t3)
@@ -346,19 +437,27 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 				c.prev.timestamps.cTx = ntp.Time64FromTime(cTxTime1)
 				c.prev.timestamps.cRx = ntp.Time64FromTime(cRxTime)
 				c.prev.timestamps.sRx = ntpresp.ReceiveTime
-				c.prev.timestamps.set = true
+				c.prev.timestamps.epoch = epoch
+				c.prev.timestamps.at = time.Now()
+				c.prev.timestamps.set = tsOK
 				c.prev.interleaved = interleavedResp
 			}
+			lastRTT = rtd
 
 			if c.Filter != nil {
-				var ok bool
-				off, ok = c.Filter.Do(t0, t1, t2, t3)
-				if !ok {
-					break
+				off, err = c.Filter.Add(epoch, off, rtd)
+				if errors.Is(err, ErrFilterPending) {
+					if !burstDone() {
+						break
+					}
+					return c.Filter.Flush(c.tsclk.Epoch())
+				}
+				if err != nil {
+					return 0, err
 				}
 			}
 
-			return cRxTime, off, nil
+			return off, nil
 		}
 	}
 }

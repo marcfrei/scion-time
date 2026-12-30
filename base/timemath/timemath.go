@@ -30,6 +30,8 @@ func Inv(d time.Duration) time.Duration {
 	}
 }
 
+// Midpoint returns the midpoint of x and y, rounded toward x.
+// The difference y-x must be representable as a time.Duration.
 func Midpoint(x, y time.Duration) time.Duration {
 	return x + (y-x)/2.0
 }

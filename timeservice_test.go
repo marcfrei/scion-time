@@ -11,8 +11,6 @@ import (
 	"github.com/scionproto/scion/pkg/snet"
 
 	"example.com/scion-time/core/client"
-	"example.com/scion-time/core/timebase"
-	"example.com/scion-time/driver/clocks"
 )
 
 func TestTimeserviceNTSChrony(t *testing.T) {
@@ -41,9 +39,6 @@ func TestTimeserviceNTSChrony(t *testing.T) {
 	ctx := context.Background()
 	log := slog.Default()
 
-	lclk := clocks.NewSystemClock(log, clocks.UnknownDrift)
-	timebase.RegisterClock(lclk)
-
 	laddr := localAddrSnet.Host
 	raddr := remoteAddrSnet.Host
 	c := &client.IPClient{
@@ -65,7 +60,7 @@ func TestTimeserviceNTSChrony(t *testing.T) {
 	c.Auth.NTSKEFetcher.Port = ntskePort
 	c.Auth.NTSKEFetcher.Log = log
 
-	_, _, err = client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr)
+	_, err = client.MeasureClockOffsetIP(ctx, log, c, laddr, raddr, 0 /* offset */)
 	if err != nil {
 		t.Fatalf("failed to measure clock offset %v", err)
 	}
