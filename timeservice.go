@@ -716,7 +716,7 @@ func createClocks(cfg svcConfig, localAddr *snet.UDPAddr, log *slog.Logger) (
 		dstIAs = append(dstIAs, remoteAddr.IA)
 	}
 
-	if cfg.SCIONDaemonAddr != "" || cfg.SCIONTopoFile != "" {
+	if cfg.SCIONDaemonAddr != "" || cfg.SCIONEndhostAPIAddr != "" || cfg.SCIONTopoFile != "" {
 		ctx := context.Background()
 		pather, err := scion.StartPather(ctx, log,
 			controlPlaneConnectorFromConfig(cfg), dstIAs)
