@@ -37,6 +37,7 @@ type IPClient struct {
 			cRx   ntp.Time64
 			sRx   ntp.Time64
 			epoch uint64
+			at    time.Time
 			set   bool
 		}
 		interleaved bool
@@ -166,6 +167,11 @@ func (c *IPClient) measureClockOffsetIP(ctx context.Context, mtrcs *ipClientMetr
 		c.Filter.StartBurst()
 	}
 
+	burstDone := func() bool {
+		return !burstEnd.IsZero() && !time.Now().Before(burstEnd) ||
+			c.Auth.Enabled && !c.Auth.NTSKEFetcher.HasCookie()
+	}
+
 	var txid uint32
 	var lastRTT time.Duration
 	buf := make([]byte, ntp.PacketLen)
@@ -179,7 +185,8 @@ exchanges:
 		ntpreq := ntp.Packet{}
 		ntpreq.SetVersion(ntp.VersionMax)
 		ntpreq.SetMode(ntp.ModeClient)
-		if c.InterleavedMode && c.prev.timestamps.set && c.prev.timestamps.epoch == epoch {
+		if c.InterleavedMode && c.prev.timestamps.set && c.prev.timestamps.epoch == epoch &&
+			time.Since(c.prev.timestamps.at) <= luckyPacketMaxAge {
 			interleavedReq = true
 			ntpreq.OriginTime = c.prev.timestamps.sRx
 			ntpreq.ReceiveTime = c.prev.timestamps.cRx
@@ -192,8 +199,16 @@ exchanges:
 		var requestID []byte
 		var ntsreq nts.Packet
 		if c.Auth.Enabled {
+			if ntskeData.Cookie == nil {
+				ntskeData, err = c.Auth.NTSKEFetcher.FetchData(ctx)
+				if err != nil {
+					c.Log.LogAttrs(ctx, slog.LevelInfo, "failed to fetch key exchange data", slog.Any("error", err))
+					return 0, err
+				}
+			}
 			ntsreq, requestID = nts.NewRequestPacket(ntskeData)
 			nts.EncodePacket(&buf, &ntsreq)
+			ntskeData.Cookie = nil
 		}
 
 		n, err := conn.WriteToUDPAddrPort(buf, remoteAddr.AddrPort())
@@ -249,7 +264,7 @@ exchanges:
 					// A late response must not be paired with the next request's
 					// timestamps: continue in basic mode.
 					c.prev.timestamps.set = false
-					if time.Now().Before(burstEnd) {
+					if !burstDone() {
 						continue exchanges
 					}
 					if c.Filter != nil {
@@ -423,6 +438,7 @@ exchanges:
 				c.prev.timestamps.cRx = ntp.Time64FromTime(cRxTime)
 				c.prev.timestamps.sRx = ntpresp.ReceiveTime
 				c.prev.timestamps.epoch = epoch
+				c.prev.timestamps.at = time.Now()
 				c.prev.timestamps.set = tsOK
 				c.prev.interleaved = interleavedResp
 			}
@@ -430,11 +446,11 @@ exchanges:
 
 			if c.Filter != nil {
 				off, err = c.Filter.Add(epoch, off, rtd)
-				if errors.Is(err, ErrFilterPending) && !burstEnd.IsZero() && !time.Now().Before(burstEnd) {
-					off, err = c.Filter.Flush(c.tsclk.Epoch())
-				}
 				if errors.Is(err, ErrFilterPending) {
-					break
+					if !burstDone() {
+						break
+					}
+					return c.Filter.Flush(c.tsclk.Epoch())
 				}
 				if err != nil {
 					return 0, err

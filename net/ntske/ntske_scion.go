@@ -15,10 +15,9 @@ import (
 
 var errNoPath = errors.New("failed to dial QUIC connection: no path")
 
-func dialQUIC(log *slog.Logger, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP,
+func dialQUIC(ctx context.Context, log *slog.Logger, localAddr, remoteAddr udp.UDPAddr, publicIP net.IP,
 	cpc scion.ControlPlaneConnector, config *tls.Config) (*scion.QUICConnection, Data, error) {
 	config.NextProtos = []string{alpn}
-	ctx := context.Background()
 
 	cp, err := cpc.Connect(ctx)
 	if err != nil {
@@ -70,6 +69,12 @@ func exchangeDataQUIC(ctx context.Context, log *slog.Logger, conn *scion.QUICCon
 		return err
 	}
 	defer func() { _ = stream.Close() }()
+	if deadline, ok := ctx.Deadline(); ok {
+		err = stream.SetDeadline(deadline)
+		if err != nil {
+			return err
+		}
+	}
 
 	var msg ExchangeMsg
 
